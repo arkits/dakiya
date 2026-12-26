@@ -123,6 +123,9 @@ pub struct Account {
     /// Login name, when it isn't the email address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
+    /// The inbox tabs that are on in Gmail, besides Primary. Unset means all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tabs: Option<Vec<String>>,
     pub protocol: Protocol,
     pub incoming: Server,
     /// Unset for Outlook, which sends through Microsoft Graph.
@@ -139,6 +142,7 @@ impl Account {
             provider,
             auth,
             username: None,
+            tabs: None,
             protocol: Protocol::Imap,
             incoming: Server::tls(imap, 993),
             smtp,
@@ -176,6 +180,11 @@ impl Account {
 
     pub fn login(&self) -> &str {
         self.username.as_deref().unwrap_or(&self.email)
+    }
+
+    /// Whether an inbox tab is on. Mail of the others belongs in Primary.
+    pub fn has_tab(&self, name: &str) -> bool {
+        self.tabs.as_ref().is_none_or(|t| t.iter().any(|t| t.eq_ignore_ascii_case(name)))
     }
 
     pub fn is_gmail(&self) -> bool {

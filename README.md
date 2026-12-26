@@ -62,8 +62,10 @@ register your own copy once:
    app isn't verified. It is your own: choose *Advanced*, then continue.
 
 The inbox has Gmail's tabs: *Primary*, *Promotions*, *Social*, *Updates* and
-*Forums*, as far as there is mail in them, and *All*. On the command line they work
-like folders: `dakiya list --folder promotions`.
+*Forums*, as far as there is mail in them, and *All*. Gmail doesn't tell other programs which
+tabs you turned off, so click the account's name in the sidebar to choose them, or
+use `dakiya account tabs gmail promotions updates`. Mail of the others is in *Primary*.
+On the command line tabs work like folders: `dakiya list --folder promotions`.
 
 ### Outlook.com
 

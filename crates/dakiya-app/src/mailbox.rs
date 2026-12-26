@@ -841,10 +841,15 @@ impl Mailbox {
         let mail = self.mail.clone();
         let form = cx.new(|cx| AccountForm::new(mail, account, window, cx));
         let subscription = cx.subscribe_in(&form, window, |this, _, e: &FormEvent, window, cx| {
+            if let FormEvent::TabsChanged(id) = e {
+                this.accounts = this.mail.accounts();
+                // Starts with a sync, which makes the tabs.
+                return this.watch(id);
+            }
             this.form = None;
             window.focus(&this.focus, cx);
             match e {
-                FormEvent::Cancelled => {}
+                FormEvent::Cancelled | FormEvent::TabsChanged(_) => {}
                 FormEvent::SignedIn(id) => {
                     this.offline.remove(id);
                     this.accounts = this.mail.accounts();

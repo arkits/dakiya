@@ -164,6 +164,12 @@ enum AccountCommand {
     Login {
         id: String,
     },
+    /// Choose the inbox tabs of a Gmail account besides Primary, to match its
+    /// settings in Gmail: promotions, social, updates, forums.
+    Tabs {
+        id: String,
+        tabs: Vec<String>,
+    },
     /// Remove an account, its credentials and its cached mail from this Mac.
     Remove {
         id: String,
@@ -531,6 +537,7 @@ async fn account(mail: &Mail, command: AccountCommand, json: bool) -> Result<()>
             eprintln!("Signed in to {}.", account.email);
             Ok(())
         }
+        AccountCommand::Tabs { id, tabs } => mail.set_tabs(&id, &tabs.iter().map(String::as_str).collect::<Vec<_>>()),
         AccountCommand::Remove { id } => mail.remove_account(&id),
     }
 }

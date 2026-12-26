@@ -17,7 +17,7 @@ use crate::pop::Pop;
 use crate::query::Query;
 use crate::secrets::Secrets;
 use crate::send::{self, Draft};
-use crate::store::{ANSWERED, Envelope, FLAGGED, Folder, Incoming, Role, SEEN, StorageStats, Store};
+use crate::store::{ANSWERED, CATEGORIES, Envelope, FLAGGED, Folder, Incoming, Role, SEEN, StorageStats, Store};
 
 /// Headers fetched the first time a folder is opened, and per older page.
 const PAGE: u32 = 300;
@@ -176,6 +176,18 @@ impl Mail {
                 Provider::Outlook => c.oauth.microsoft = Some(client),
                 Provider::Custom => bail!("OAuth is only supported for Gmail and Outlook"),
             }
+            Ok(())
+        })
+    }
+
+    /// Choose which inbox tabs a Gmail account has besides Primary, to match its
+    /// settings there. Takes effect with the next [`Mail::sync_account`].
+    pub fn set_tabs(&self, id: &str, tabs: &[&str]) -> Result<()> {
+        let id = self.account(id)?.id;
+        let find = |t: &&str| CATEGORIES[1..].iter().find(|c| c.eq_ignore_ascii_case(t)).map(|c| c.to_lowercase());
+        let tabs = tabs.iter().map(|t| find(t).with_context(|| format!("Gmail has no tab {t:?}"))).collect::<Result<Vec<_>>>()?;
+        self.update_config(|c| {
+            c.accounts.iter_mut().filter(|a| a.id == id).for_each(|a| a.tabs = Some(tabs.clone()));
             Ok(())
         })
     }
@@ -347,7 +359,7 @@ impl Mail {
             if c.is_gmail()
                 && let Some(inbox) = folders.iter().find(|f| f.2 == Role::Inbox).map(|f| f.0.clone())
             {
-                folders.extend(Folder::categories(&inbox));
+                folders.extend(Folder::categories(&inbox, |name| account.has_tab(name)));
             }
             c.done();
             self.inner.store.set_folders(&account.id, &folders)?;

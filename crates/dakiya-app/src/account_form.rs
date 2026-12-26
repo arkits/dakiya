@@ -1,7 +1,7 @@
 //! Adding an account, and signing in to or removing an existing one.
 
 use dakiya_core::config::OAuthClient;
-use dakiya_core::{Account, Auth, Mail, Protocol, Provider, Server};
+use dakiya_core::{Account, Auth, CATEGORIES, Mail, Protocol, Provider, Server};
 use gpui::prelude::*;
 use gpui::{Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, SharedString, Subscription, Task, Window, div, px};
 use gpuikit::input::{InputState, InputStateEvent, SubmitOn};
@@ -49,6 +49,8 @@ pub enum FormEvent {
     /// The account with this id can be used now.
     SignedIn(String),
     Removed(String),
+    /// Other inbox tabs were chosen. The form stays open.
+    TabsChanged(String),
     Cancelled,
 }
 
@@ -288,6 +290,50 @@ impl AccountForm {
         cx.notify();
     }
 
+    /// Which of Gmail's inbox tabs to have. Applies at once.
+    fn tab_choice(&self, account: &Account, p: Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let chips = CATEGORIES[1..].iter().copied().map(|name| {
+            let on = account.has_tab(name);
+            div()
+                .id(name)
+                .h(px(24.))
+                .px(px(9.))
+                .flex()
+                .items_center()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(p.line)
+                .text_size(px(12.5))
+                .cursor_pointer()
+                .when(on, |d| d.bg(p.selected).font_weight(FontWeight::MEDIUM))
+                .when(!on, |d| d.text_color(p.muted).hover(move |s| s.bg(p.hover)))
+                .child(name)
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_tab(name, cx)))
+        });
+        let chips: Vec<_> = chips.collect();
+        labelled("Inbox tabs", div().flex().gap(px(6.)).children(chips), p).child(
+            div()
+                .text_size(px(12.))
+                .line_height(px(17.))
+                .text_color(p.muted)
+                .child("Choose the ones that are on in Gmail. Mail of the others is in Primary."),
+        )
+    }
+
+    fn toggle_tab(&mut self, name: &'static str, cx: &mut Context<Self>) {
+        let Some(account) = &self.existing else { return };
+        let tabs: Vec<&str> = CATEGORIES[1..].iter().copied().filter(|t| account.has_tab(t) != (*t == name)).collect();
+        let id = account.id.clone();
+        match self.mail.set_tabs(&id, &tabs).and_then(|()| self.mail.account(&id)) {
+            Ok(account) => {
+                self.existing = Some(account);
+                cx.emit(FormEvent::TabsChanged(id));
+            }
+            Err(e) => self.error = Some(format!("{e:#}").into()),
+        }
+        cx.notify();
+    }
+
     fn choose_protocol(&mut self, pop: bool, cx: &mut Context<Self>) {
         self.pop = pop;
         // Keep up with the choice, unless another host was typed in.
@@ -424,6 +470,8 @@ impl Render for AccountForm {
         });
         let client = self.needs_client().then(|| self.client_fields(p, window, cx));
 
+        let tabs = self.existing.clone().filter(Account::is_gmail).map(|a| self.tab_choice(&a, p, cx));
+
         let content = div()
             .p(px(24.))
             .flex()
@@ -431,6 +479,7 @@ impl Render for AccountForm {
             .gap(px(15.))
             .child(div().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).truncate().child(title))
             .children(kinds)
+            .children(tabs)
             .when(adding, |d| {
                 let hint = match self.kind {
                     Kind::Gmail => "you@gmail.com",

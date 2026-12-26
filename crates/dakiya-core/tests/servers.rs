@@ -442,6 +442,16 @@ async fn gmail_categories() {
     assert!(!subjects("inbox").contains(&e.subject));
     let e = mail.list(&[folder("primary").id], 1, 0).unwrap().remove(0);
     assert!(mail.move_to(e.id, promotions).await.is_err());
+
+    // Mail of a tab that is off in Gmail is in Primary.
+    assert!(mail.set_tabs("g", &["nonsense"]).is_err());
+    mail.set_tabs("g", &["Promotions"]).unwrap();
+    mail.sync_account("g").await.unwrap();
+    assert_eq!((counts("primary").0, subjects("primary")[0].as_str()), (42, "social 1"));
+    assert!(mail.find_folder("g", "social").is_err());
+    mail.set_tabs("g", &[]).unwrap();
+    mail.sync_account("g").await.unwrap();
+    assert!(mail.find_folder("g", "primary").is_err());
 }
 
 async fn http(path: &str) -> String {

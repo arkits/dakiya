@@ -81,10 +81,22 @@ pub struct Folder {
 }
 
 impl Folder {
-    /// A row for each of Gmail's inbox tabs, as [`Store::set_folders`] takes them.
-    pub fn categories(inbox: &str) -> impl Iterator<Item = (String, String, Role)> {
-        // A tab can't occur in the name of a real folder.
-        CATEGORIES.iter().map(move |name| (format!("{inbox}\t{name}"), name.to_string(), Role::Category))
+    /// A row for each of Gmail's inbox tabs, as [`Store::set_folders`] takes
+    /// them. Empty if only Primary is left, which is then the whole inbox.
+    ///
+    /// The search is part of the path. Choosing other tabs therefore makes new
+    /// rows, and nothing cached for the old ones is mistaken for theirs.
+    pub fn categories(inbox: &str, has_tab: impl Fn(&str) -> bool) -> Vec<(String, String, Role)> {
+        let on: Vec<&str> = CATEGORIES[1..].iter().copied().filter(|n| has_tab(n)).collect();
+        if on.is_empty() {
+            return Vec::new();
+        }
+        let term = |name: &&str| format!("category:{}", name.to_lowercase());
+        // By exclusion, so that every message is in at least one tab.
+        let primary = on.iter().map(|n| format!("-{}", term(n))).collect::<Vec<_>>().join(" ");
+        // A tab character can't occur in the name of a real folder.
+        let row = |name: &str, search: String| (format!("{inbox}\t{search}"), name.to_owned(), Role::Category);
+        std::iter::once(row(CATEGORIES[0], primary)).chain(on.iter().map(|n| row(n, term(n)))).collect()
     }
 
     /// The folder on the server that holds these messages.
@@ -94,18 +106,7 @@ impl Folder {
 
     /// For a category, the search that finds its messages in the inbox.
     pub fn filter(&self) -> Option<String> {
-        if self.role != Role::Category {
-            return None;
-        }
-        let term = |name: &str| format!("category:{}", name.to_lowercase());
-        let raw = match CATEGORIES.split_first() {
-            // By exclusion, so that every message is in at least one tab.
-            Some((primary, others)) if self.name == *primary => {
-                others.iter().map(|n| format!("-{}", term(n))).collect::<Vec<_>>().join(" ")
-            }
-            _ => term(&self.name),
-        };
-        Some(format!("X-GM-RAW \"{raw}\""))
+        self.path.split_once('\t').map(|(_, search)| format!("X-GM-RAW \"{search}\""))
     }
 }
 
