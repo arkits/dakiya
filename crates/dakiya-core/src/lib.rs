@@ -1,0 +1,23 @@
+//! dakiya's mail engine. The server is the archive; the disk is a bounded cache.
+//!
+//! Start with [`Mail`]: it owns the configuration, the local store and the
+//! server connections, and it is what both the CLI and the app talk to.
+
+pub mod config;
+pub mod html;
+mod imap;
+mod mail;
+pub mod mime;
+mod net;
+pub mod oauth;
+mod pop;
+pub mod query;
+pub mod secrets;
+pub mod send;
+pub mod store;
+
+pub use config::{Account, Auth, Config, Protocol, Provider, Security, Server, Storage};
+pub use mail::{Event, Mail, SearchResult};
+pub use mime::{AttachmentInfo, Body};
+pub use send::Draft;
+pub use store::{Envelope, Folder, Role, StorageStats};

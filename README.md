@@ -2,4 +2,143 @@
 
 # dakiya
 
+A macOS mail client for Gmail, Outlook.com and your own domain, written in Rust
+with [GPUI](https://www.gpui.rs) and [gpuikit](https://crates.io/crates/gpuikit).
+It comes as an app and as a command line tool.
+
+Your mail stays on the server. dakiya keeps headers and the messages you
+recently opened, and asks the server when you search. In a test mailbox of 6,000
+messages and 634 MB, it used 180 KB after the first sync and 1.7 MB with 5,000
+headers and 200 opened messages.
+
+![The main window](assets/screenshot.png)
+
+## Install
+
+You need Rust and the Xcode command line tools.
+
+```sh
+scripts/bundle.sh                        # builds dist/Dakiya.app
+cp -R dist/Dakiya.app /Applications/
+ln -s /Applications/Dakiya.app/Contents/MacOS/dakiya ~/.local/bin/dakiya   # optional
+```
+
+The app and the command line tool share accounts and cached mail. macOS asks
+once per program for access to the saved passwords, and again after a rebuild
+unless you sign with your own certificate (`CODESIGN_IDENTITY`).
+
+## Accounts
+
+Add accounts in the app, or with `dakiya account add`.
+
+### Migadu, or any other host
+
+Choose *Migadu / other* and enter your address and mailbox password. Migadu's servers
+are filled in. For another host, replace them as `host:port`. Ports 143, 110, 587 and
+25 use STARTTLS, everything else TLS.
+
+Pick IMAP unless you have a reason not to. POP works too, but it has no folders, no
+server search, and no way to archive or delete. Opening a message over POP downloads
+all of it, although only its text is kept. dakiya never deletes mail from a POP server.
+
+### Gmail
+
+There are two ways to sign in.
+
+**App password.** The quick one. Turn on 2-Step Verification, create a password at
+[myaccount.google.com/apppasswords](https://myaccount.google.com/apppasswords),
+and paste it.
+
+**Google sign-in (OAuth).** Google only lets registered apps do this, so you
+register your own copy once:
+
+1. Create a project in the [Google Cloud console](https://console.cloud.google.com/auth/overview)
+   and fill in the app name and email. Choose *External*.
+2. Under *Audience*, choose *Publish app*. Left in *Testing*, Google answers
+   `Error 403: access_denied` unless you list yourself as a test user, and even then
+   signs you out every 7 days. You don't need to submit it for verification.
+3. Under *Clients*, create a client of type *Desktop app*.
+4. Paste its client ID and secret into dakiya, then sign in. Google warns that the
+   app isn't verified. It is your own: choose *Advanced*, then continue.
+
+### Outlook.com
+
+Microsoft only offers OAuth, and also needs a registered app:
+
+1. Open [app registrations](https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade).
+   Since June 2024 an app has to belong to a directory. A personal account gets
+   one by [signing up for Azure](https://azure.microsoft.com/free).
+2. Create a registration whose supported account types include *personal Microsoft
+   accounts*.
+3. Under *Authentication*, add the platform *Mobile and desktop applications* with
+   the redirect URI `http://localhost`. No secret or API permissions are needed.
+4. Paste the application (client) ID into dakiya, then sign in.
+
+IMAP must be on in Outlook.com under Settings, Mail, Forwarding and IMAP. Sending goes
+through Microsoft Graph, because newer mailboxes don't accept SMTP.
+
+To build the client IDs in, set `DAKIYA_GOOGLE_CLIENT_ID`,
+`DAKIYA_GOOGLE_CLIENT_SECRET` and `DAKIYA_MICROSOFT_CLIENT_ID` when compiling.
+
+## Keys
+
+| | |
+| --- | --- |
+| `j` `k` or arrows | next, previous |
+| `r` `a` `f` | reply, reply all, forward |
+| `c` | new message |
+| `e` | archive |
+| `#` or delete | move to Trash |
+| `u` `s` | read or unread, star |
+| `/` | search, `esc` to leave |
+| `cmd-enter` | send |
+
+Search understands `from:`, `to:`, `subject:`, `after:2026-01-31`, `before:`,
+`is:unread`, `is:starred`, `has:attachment` and quoted phrases. Gmail accounts take
+all of Gmail's own operators.
+
+## Command line
+
+```sh
+dakiya account add other you@example.com      # Migadu, unless you pass --server and --smtp
+dakiya sync
+dakiya list --unread
+dakiya read 42
+dakiya search "from:mira kiln"
+dakiya reply 42 --help
+dakiya storage            # what is on disk; can also free it
+```
+
+Every command takes `--json`.
+
+## Storage
+
+Everything is in `~/Library/Application Support/dakiya`. The limits are in
+`config.toml` there:
+
+```toml
+[storage]
+body_cache_mb = 200        # text of opened messages, least recently used go first
+headers_per_folder = 5000
+```
+
+Attachments are never cached. Passwords and tokens are in the macOS Keychain.
+
+## Privacy
+
+Remote images are not loaded unless you open a message in the browser with images.
+Connections are always encrypted, except to servers on this Mac. Nothing is deleted
+permanently; deleting moves mail to Trash.
+
+## Development
+
+```sh
+cargo test --workspace
+scripts/test-servers.sh      # against Dovecot and Mailpit in Docker
+```
+
+`DAKIYA_HOME` and `DAKIYA_SECRETS=file` keep a test setup away from your own.
+[`drive.rs`](crates/dakiya-app/src/drive.rs) runs the app offscreen from a script and
+takes screenshots. [PLAN.md](PLAN.md) has the design and what comes next.
+
 Created in [T3 Code](https://t3.codes).

@@ -1,0 +1,717 @@
+//! The main window: folders, a message list and a reader.
+//!
+//! All data comes from the local store. Network work changes the store, which
+//! emits events, and those reload what is on screen.
+
+mod view;
+
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use dakiya_core::{Account, Body, Draft, Envelope, Event, Folder, Mail, Role};
+use gpui::prelude::*;
+use gpui::{
+    App, ClipboardItem, Context, Entity, FocusHandle, Focusable, ScrollHandle, ScrollStrategy, SharedString, Subscription, Task,
+    UniformListScrollHandle, Window,
+};
+use gpuikit::input::{InputState, InputStateEvent, SubmitOn};
+use gpuikit::markdown::Markdown;
+use tokio::sync::broadcast::error::RecvError;
+use tokio::task::AbortHandle;
+
+use crate::account_form::{AccountForm, FormEvent};
+use crate::{compose, rt, theme};
+
+/// More than the default header limit of a few accounts together. A row is a
+/// few hundred bytes, and only visible ones are laid out.
+const MAX_ROWS: u32 = 50_000;
+const MAX_HITS: u32 = 200;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    AllInboxes,
+    Folder(i64),
+}
+
+enum Reader {
+    Empty,
+    Loading,
+    Failed(SharedString),
+    Ready { body: Box<Body>, text: Option<Entity<Markdown>>, remote_images: usize },
+}
+
+struct Search {
+    query: String,
+    hits: Vec<Envelope>,
+    notes: Vec<String>,
+    /// The servers have not answered yet; `hits` are from this Mac.
+    running: bool,
+    _task: Task<()>,
+}
+
+pub struct Mailbox {
+    mail: Mail,
+    accounts: Vec<Account>,
+    folders: Vec<Folder>,
+    view: View,
+    list: Vec<Envelope>,
+    /// Being moved away. Hidden at once, before the server confirms.
+    leaving: HashSet<i64>,
+    /// Folders with nothing older to fetch, or where fetching failed.
+    exhausted: HashSet<i64>,
+    /// True once fetched, until the list on screen includes the result.
+    loading_older: HashMap<i64, bool>,
+    syncing: HashSet<i64>,
+    /// The message in the reader. Kept while it is open, even if it leaves the list.
+    selected: Option<Envelope>,
+    reader: Reader,
+    _reading: Option<Task<()>>,
+    search_input: Entity<InputState>,
+    search: Option<Search>,
+    offline: HashMap<String, SharedString>,
+    watchers: HashMap<String, AbortHandle>,
+    form: Option<(Entity<AccountForm>, Subscription)>,
+    notice: Option<(SharedString, Task<()>)>,
+    disk_bytes: u64,
+    reloading: bool,
+    reload_again: bool,
+    list_scroll: UniformListScrollHandle,
+    reader_scroll: ScrollHandle,
+    focus: FocusHandle,
+    _subscriptions: Vec<Subscription>,
+}
+
+/// Shown instead of the mailbox when the local data can't be opened.
+pub enum Root {
+    Mailbox(Entity<Mailbox>),
+    Failed(SharedString),
+}
+
+impl Root {
+    pub fn new(mail: anyhow::Result<Mail>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        match mail {
+            Ok(mail) => Self::Mailbox(cx.new(|cx| Mailbox::new(mail, window, cx))),
+            Err(e) => Self::Failed(format!("{e:#}").into()),
+        }
+    }
+}
+
+impl Mailbox {
+    fn new(mail: Mail, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let search_input = cx.new(|cx| InputState::new_singleline(cx).submit_on(SubmitOn::Enter));
+        let subscriptions = vec![
+            cx.subscribe_in(&search_input, window, |this, _, e: &InputStateEvent, window, cx| match e {
+                InputStateEvent::TextChanged => this.search_changed(cx),
+                // Into the results.
+                InputStateEvent::Submit => {
+                    window.focus(&this.focus, cx);
+                    if let Some(first) = this.rows().first().cloned() {
+                        this.select(first, cx);
+                    }
+                }
+                _ => {}
+            }),
+            cx.observe_window_appearance(window, |_, window, cx| theme::apply(window.appearance(), cx)),
+        ];
+
+        let mut events = mail.subscribe();
+        cx.spawn(async move |this, cx| {
+            loop {
+                let event = match events.recv().await {
+                    Ok(e) => Some(e),
+                    Err(RecvError::Lagged(_)) => None,
+                    Err(RecvError::Closed) => return,
+                };
+                if this.update(cx, |this, cx| this.on_event(event, cx)).is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+
+        let accounts = mail.accounts();
+        let folders = mail.folders(None).unwrap_or_default();
+        let mut this = Self {
+            view: View::AllInboxes,
+            folders,
+            list: Vec::new(),
+            leaving: HashSet::new(),
+            exhausted: HashSet::new(),
+            loading_older: HashMap::new(),
+            syncing: HashSet::new(),
+            selected: None,
+            reader: Reader::Empty,
+            _reading: None,
+            search_input,
+            search: None,
+            offline: HashMap::new(),
+            watchers: HashMap::new(),
+            form: None,
+            notice: None,
+            disk_bytes: 0,
+            reloading: false,
+            reload_again: false,
+            list_scroll: UniformListScrollHandle::new(),
+            reader_scroll: ScrollHandle::new(),
+            focus: cx.focus_handle(),
+            _subscriptions: subscriptions,
+            accounts: Vec::new(),
+            mail,
+        };
+        window.focus(&this.focus, cx);
+        for a in &accounts {
+            this.watch(&a.id);
+        }
+        this.accounts = accounts;
+        if this.accounts.is_empty() {
+            this.open_form(None, window, cx);
+        }
+        this.reload(cx);
+        this
+    }
+
+    fn watch(&mut self, account: &str) {
+        let (mail, id) = (self.mail.clone(), account.to_owned());
+        let task = rt::spawn(async move { mail.watch(&id).await });
+        if let Some(old) = self.watchers.insert(account.to_owned(), task.abort_handle()) {
+            old.abort();
+        }
+    }
+
+    fn on_event(&mut self, event: Option<Event>, cx: &mut Context<Self>) {
+        match event {
+            Some(Event::Offline { account, error }) => {
+                tracing::info!(account, "offline: {error}");
+                self.offline.insert(account, error.into());
+                cx.notify();
+            }
+            Some(Event::Online { account }) => {
+                self.offline.remove(&account);
+                self.exhausted.clear();
+                cx.notify();
+            }
+            Some(Event::Folder { .. }) | None => self.reload(cx),
+        }
+    }
+
+    // What is shown ----------------------------------------------------------
+
+    fn rows(&self) -> &[Envelope] {
+        match &self.search {
+            Some(s) => &s.hits,
+            None => &self.list,
+        }
+    }
+
+    fn inboxes(&self) -> Vec<i64> {
+        self.folders.iter().filter(|f| f.role == Role::Inbox).map(|f| f.id).collect()
+    }
+
+    fn shown_folders(&self) -> Vec<i64> {
+        match self.view {
+            View::AllInboxes => self.inboxes(),
+            View::Folder(id) => vec![id],
+        }
+    }
+
+    fn folder(&self, id: i64) -> Option<&Folder> {
+        self.folders.iter().find(|f| f.id == id)
+    }
+
+    /// Read everything on screen again. Calls made meanwhile are combined.
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.reloading, true) {
+            self.reload_again = true;
+            return;
+        }
+        let (mail, view) = (self.mail.clone(), self.view);
+        let hits: Vec<i64> = self.search.iter().flat_map(|s| &s.hits).map(|e| e.id).collect();
+        let selected = self.selected.as_ref().map(|e| e.id);
+        cx.spawn(async move |this, cx| {
+            let loaded = rt::blocking(move || -> anyhow::Result<_> {
+                let folders = mail.folders(None)?;
+                let shown: Vec<i64> = match view {
+                    View::AllInboxes => folders.iter().filter(|f| f.role == Role::Inbox).map(|f| f.id).collect(),
+                    View::Folder(id) => vec![id],
+                };
+                let list = mail.list(&shown, MAX_ROWS, 0)?;
+                // Hits that were moved are gone; the others may have new flags.
+                let hits: HashMap<i64, Option<Envelope>> = hits.into_iter().map(|id| (id, mail.envelope(id).ok())).collect();
+                let selected = selected.and_then(|id| mail.envelope(id).ok());
+                Ok((folders, list, hits, selected, mail.storage()?.disk_bytes))
+            })
+            .await;
+            this.update(cx, |this, cx| {
+                this.reloading = false;
+                match loaded {
+                    Ok((folders, list, mut hits, selected, disk_bytes)) => {
+                        this.folders = folders;
+                        this.disk_bytes = disk_bytes;
+                        if this.view == view {
+                            this.list = list;
+                            this.list.retain(|e| !this.leaving.contains(&e.id));
+                        }
+                        if let Some(s) = &mut this.search {
+                            s.hits.retain_mut(|e| match hits.remove(&e.id) {
+                                Some(Some(new)) => {
+                                    *e = new;
+                                    true
+                                }
+                                Some(None) => false,
+                                // Found after the reload started.
+                                None => true,
+                            });
+                        }
+                        if let (Some(old), Some(new)) = (&mut this.selected, selected)
+                            && old.id == new.id
+                        {
+                            *old = new;
+                        }
+                    }
+                    Err(e) => this.say(format!("Could not read local mail: {e:#}"), cx),
+                }
+                if std::mem::take(&mut this.reload_again) {
+                    this.reload(cx);
+                } else {
+                    this.loading_older.retain(|_, fetched| !*fetched);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Show a message at the bottom of the list for a while.
+    fn say(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        let clear = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(8)).await;
+            this.update(cx, |this, cx| {
+                this.notice = None;
+                cx.notify();
+            })
+            .ok();
+        });
+        self.notice = Some((text.into(), clear));
+        cx.notify();
+    }
+
+    fn open_view(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_search(cx);
+        window.focus(&self.focus, cx);
+        if self.view != view {
+            self.view = view;
+            self.list.clear();
+            self.deselect();
+            self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+            self.reload(cx);
+        }
+        for id in self.shown_folders() {
+            self.sync(id, cx);
+        }
+        cx.notify();
+    }
+
+    fn sync(&mut self, folder: i64, cx: &mut Context<Self>) {
+        self.exhausted.remove(&folder);
+        if !self.syncing.insert(folder) {
+            return;
+        }
+        let mail = self.mail.clone();
+        cx.spawn(async move |this, cx| {
+            let result = rt::io(async move { mail.sync_folder(folder).await }).await;
+            this.update(cx, |this, cx| {
+                this.syncing.remove(&folder);
+                if let Err(e) = result {
+                    this.say(format!("Could not check for mail: {e:#}"), cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        for id in self.shown_folders() {
+            self.sync(id, cx);
+        }
+        // An account waiting to reconnect tries again now.
+        for id in self.offline.keys().cloned().collect::<Vec<_>>() {
+            self.watch(&id);
+        }
+        cx.notify();
+    }
+
+    /// Fetch older mail once the oldest message of a folder comes into view.
+    fn scrolled(&mut self, visible: Range<usize>, cx: &mut Context<Self>) {
+        if self.search.is_some() {
+            return;
+        }
+        for folder in self.shown_folders() {
+            if self.exhausted.contains(&folder) || self.loading_older.contains_key(&folder) || self.syncing.contains(&folder) {
+                continue;
+            }
+            if self.folder(folder).is_none_or(|f| self.offline.contains_key(&f.account)) {
+                continue;
+            }
+            let Some(last) = self.list.iter().rposition(|e| e.folder_id == folder) else { continue };
+            if visible.end + 30 < last {
+                continue;
+            }
+            self.loading_older.insert(folder, false);
+            let mail = self.mail.clone();
+            cx.spawn(async move |this, cx| {
+                let result = rt::io(async move { mail.load_older(folder).await }).await;
+                this.update(cx, |this, cx| {
+                    match result {
+                        Ok(0) => {
+                            this.loading_older.remove(&folder);
+                            this.exhausted.insert(folder);
+                        }
+                        Ok(_) => {
+                            this.loading_older.insert(folder, true);
+                            this.reload(cx);
+                        }
+                        Err(e) => {
+                            this.loading_older.remove(&folder);
+                            // Not again until the next check for mail.
+                            this.exhausted.insert(folder);
+                            this.say(format!("Could not load older mail: {e:#}"), cx);
+                        }
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
+    }
+
+    // Reading ----------------------------------------------------------------
+
+    fn deselect(&mut self) {
+        self.selected = None;
+        self.reader = Reader::Empty;
+        self._reading = None;
+    }
+
+    fn select(&mut self, e: Envelope, cx: &mut Context<Self>) {
+        if self.selected.as_ref().is_some_and(|s| s.id == e.id) && !matches!(self.reader, Reader::Failed(_)) {
+            return;
+        }
+        let (id, unread, mail) = (e.id, e.unread, self.mail.clone());
+        self.selected = Some(e);
+        self.reader = Reader::Loading;
+        self.reader_scroll.set_offset(Default::default());
+        // Replacing the task cancels the previous one.
+        self._reading = Some(cx.spawn(async move |this, cx| {
+            // Holding down an arrow key shouldn't fetch everything it passes.
+            cx.background_executor().timer(Duration::from_millis(90)).await;
+            let fetch = mail.clone();
+            let result = rt::io(async move {
+                let (_, body) = fetch.body(id).await?;
+                let rendered = body.render();
+                let text = (!rendered.is_empty()).then(|| rendered.to_markdown());
+                anyhow::Ok((body, text, rendered.remote_images))
+            })
+            .await;
+            let ok = result.is_ok();
+            this.update(cx, |this, cx| {
+                this.reader = match result {
+                    Ok((body, text, remote_images)) => {
+                        Reader::Ready { body: Box::new(body), text: text.map(|t| cx.new(|cx| Markdown::new(t, cx))), remote_images }
+                    }
+                    Err(e) => Reader::Failed(format!("{e:#}").into()),
+                };
+                cx.notify();
+                if ok && unread {
+                    this.run("mark as read", async move { mail.set_read(id, true).await }, cx);
+                }
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    fn step(&mut self, by: isize, cx: &mut Context<Self>) {
+        let rows = self.rows();
+        let current = self.selected.as_ref().and_then(|s| rows.iter().position(|e| e.id == s.id));
+        let next = match current {
+            Some(i) => i.saturating_add_signed(by).min(rows.len().saturating_sub(1)),
+            None => 0,
+        };
+        self.go_to(next, cx);
+    }
+
+    fn go_to(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(e) = self.rows().get(index).cloned() {
+            self.list_scroll.scroll_to_item(index, ScrollStrategy::Nearest);
+            self.select(e, cx);
+        }
+    }
+
+    // Acting on the open message ----------------------------------------------
+
+    /// Run something in the background and only report failure.
+    fn run(&mut self, what: &'static str, work: impl Future<Output = anyhow::Result<()>> + Send + 'static, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = rt::io(work).await {
+                this.update(cx, |this, cx| this.say(format!("Could not {what}: {e:#}"), cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    fn file(&mut self, trash: bool, cx: &mut Context<Self>) {
+        let Some(e) = &self.selected else { return };
+        let id = e.id;
+        let index = self.rows().iter().position(|e| e.id == id);
+        self.leaving.insert(id);
+        self.list.retain(|e| e.id != id);
+        if let Some(s) = &mut self.search {
+            s.hits.retain(|e| e.id != id);
+        }
+        self.deselect();
+        // On to the message that took its place, or the new last one.
+        if let Some(i) = index
+            && !self.rows().is_empty()
+        {
+            self.go_to(i.min(self.rows().len() - 1), cx);
+        }
+        let mail = self.mail.clone();
+        cx.spawn(async move |this, cx| {
+            let result = rt::io(async move { if trash { mail.trash(id).await } else { mail.archive(id).await } }).await;
+            this.update(cx, |this, cx| {
+                this.leaving.remove(&id);
+                if let Err(e) = result {
+                    this.say(format!("Could not {}: {e:#}", if trash { "move to Trash" } else { "archive" }), cx);
+                    this.reload(cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn toggle_read(&mut self, cx: &mut Context<Self>) {
+        let Some(e) = &self.selected else { return };
+        let (mail, id, read) = (self.mail.clone(), e.id, e.unread);
+        self.run("change the message", async move { mail.set_read(id, read).await }, cx);
+    }
+
+    fn toggle_star(&mut self, cx: &mut Context<Self>) {
+        let Some(e) = &self.selected else { return };
+        let (mail, id, on) = (self.mail.clone(), e.id, !e.flagged);
+        self.run("change the message", async move { mail.set_flagged(id, on).await }, cx);
+    }
+
+    fn save_attachment(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(e) = &self.selected else { return };
+        let (mail, id) = (self.mail.clone(), e.id);
+        self.say("Downloading…", cx);
+        cx.spawn(async move |this, cx| {
+            let result = rt::io(async move {
+                let home = std::env::var_os("HOME").ok_or_else(|| anyhow::anyhow!("no home folder"))?;
+                mail.save_attachment(id, index, &PathBuf::from(home).join("Downloads")).await
+            })
+            .await;
+            this.update(cx, |this, cx| match result {
+                Ok(path) => {
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    this.say(format!("Saved {name} to Downloads"), cx);
+                    cx.reveal_path(&path);
+                }
+                Err(e) => this.say(format!("Could not save the attachment: {e:#}"), cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Open the sender's HTML in the browser, with images if asked.
+    fn show_original(&mut self, images: bool, cx: &mut Context<Self>) {
+        let Some(e) = &self.selected else { return };
+        let (mail, id) = (self.mail.clone(), e.id);
+        self.run(
+            "open the original",
+            async move {
+                let path = mail.export_html(id, images).await?;
+                std::process::Command::new("open").arg(path).spawn()?;
+                Ok(())
+            },
+            cx,
+        );
+    }
+
+    fn copy(&mut self, cx: &mut Context<Self>) {
+        if let Reader::Ready { text: Some(text), .. } = &self.reader
+            && let Some(s) = text.read(cx).selected_text()
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(s));
+        }
+    }
+
+    // Writing ----------------------------------------------------------------
+
+    fn new_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let account = match self.view {
+            View::Folder(id) => self.folder(id).map(|f| f.account.clone()),
+            View::AllInboxes => None,
+        };
+        match account.or_else(|| self.accounts.first().map(|a| a.id.clone())) {
+            Some(account) => compose::open(self.mail.clone(), Draft { account, ..Default::default() }, cx),
+            None => self.open_form(None, window, cx),
+        }
+    }
+
+    fn answer(&mut self, kind: Answer, cx: &mut Context<Self>) {
+        let Some(e) = &self.selected else { return };
+        let (mail, id) = (self.mail.clone(), e.id);
+        cx.spawn(async move |this, cx| {
+            let from = mail.clone();
+            let draft = rt::io(async move {
+                match kind {
+                    Answer::Reply => from.reply(id, false).await,
+                    Answer::ReplyAll => from.reply(id, true).await,
+                    Answer::Forward => from.forward(id).await,
+                }
+            })
+            .await;
+            this.update(cx, |this, cx| match draft {
+                Ok(draft) => cx.defer(move |cx| compose::open(mail, draft, cx)),
+                Err(e) => this.say(format!("Could not open the message: {e:#}"), cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    // Searching --------------------------------------------------------------
+
+    fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.search_input.focus_handle(cx), cx);
+        self.search_input.update(cx, |s, cx| {
+            let end = s.content().len();
+            s.set_selected_range(0..end);
+            cx.notify();
+        });
+    }
+
+    fn leave_search(&mut self, cx: &mut Context<Self>) {
+        if self.search.take().is_some() {
+            self.deselect();
+        }
+        self.search_input.update(cx, |s, cx| s.set_content_silent("", cx));
+        cx.notify();
+    }
+
+    /// Search one account when a folder of it is open, otherwise all of them.
+    fn search_scope(&self) -> Option<String> {
+        match self.view {
+            View::AllInboxes => None,
+            View::Folder(id) => self.folder(id).map(|f| f.account.clone()),
+        }
+    }
+
+    fn search_changed(&mut self, cx: &mut Context<Self>) {
+        let query = self.search_input.read(cx).content().trim().to_owned();
+        if self.search.as_ref().is_some_and(|s| s.query == query) {
+            return;
+        }
+        if query.is_empty() {
+            return self.leave_search(cx);
+        }
+        let (mail, scope, q) = (self.mail.clone(), self.search_scope(), query.clone());
+        let task = cx.spawn(async move |this, cx| {
+            // What is already here, right away.
+            cx.background_executor().timer(Duration::from_millis(60)).await;
+            let (m, s, text) = (mail.clone(), scope.clone(), q.clone());
+            let local = rt::blocking(move || m.search_local(s.as_deref(), None, &text, MAX_HITS)).await;
+            this.update(cx, |this, cx| {
+                if let (Some(s), Ok(hits)) = (&mut this.search, local) {
+                    s.hits = hits;
+                    this.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    cx.notify();
+                }
+            })
+            .ok();
+            // Then the servers, once typing pauses.
+            cx.background_executor().timer(Duration::from_millis(500)).await;
+            let result = rt::io(async move { mail.search(scope.as_deref(), None, &q, MAX_HITS).await }).await;
+            this.update(cx, |this, cx| {
+                if let Some(s) = &mut this.search {
+                    s.running = false;
+                    match result {
+                        Ok(r) => (s.hits, s.notes) = (r.hits, r.notes),
+                        Err(e) => s.notes = vec![format!("{e:#}")],
+                    }
+                    cx.notify();
+                }
+            })
+            .ok();
+        });
+        // Keep the old hits until there are new ones, so the list doesn't flash.
+        let hits = self.search.take().map(|s| s.hits).unwrap_or_default();
+        self.search = Some(Search { query, hits, notes: Vec::new(), running: true, _task: task });
+        cx.notify();
+    }
+
+    fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        self.leave_search(cx);
+    }
+
+    // Accounts ---------------------------------------------------------------
+
+    fn open_form(&mut self, account: Option<Account>, window: &mut Window, cx: &mut Context<Self>) {
+        let mail = self.mail.clone();
+        let form = cx.new(|cx| AccountForm::new(mail, account, window, cx));
+        let subscription = cx.subscribe_in(&form, window, |this, _, e: &FormEvent, window, cx| {
+            this.form = None;
+            window.focus(&this.focus, cx);
+            match e {
+                FormEvent::Cancelled => {}
+                FormEvent::SignedIn(id) => {
+                    this.offline.remove(id);
+                    this.accounts = this.mail.accounts();
+                    this.watch(id);
+                }
+                FormEvent::Removed(id) => {
+                    if let Some(w) = this.watchers.remove(id) {
+                        w.abort();
+                    }
+                    this.offline.remove(id);
+                    this.accounts = this.mail.accounts();
+                    this.view = View::AllInboxes;
+                    this.list.clear();
+                    this.leave_search(cx);
+                    this.deselect();
+                    if this.accounts.is_empty() {
+                        this.open_form(None, window, cx);
+                    }
+                }
+            }
+            this.reload(cx);
+            cx.notify();
+        });
+        self.form = Some((form, subscription));
+        cx.notify();
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Answer {
+    Reply,
+    ReplyAll,
+    Forward,
+}
+
+impl Focusable for Mailbox {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}

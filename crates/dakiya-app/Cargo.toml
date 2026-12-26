@@ -1,0 +1,22 @@
+[package]
+name = "dakiya-app"
+description = "dakiya for macOS"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+# Scripted, offscreen runs for trying out changes to the interface. See src/drive.rs.
+drive = ["gpui/test-support", "gpui_platform/test-support"]
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+dakiya-core.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+gpuikit = { workspace = true, features = ["runtime_shaders"] }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
