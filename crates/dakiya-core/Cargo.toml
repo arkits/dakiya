@@ -18,6 +18,7 @@ imap-proto.workspace = true
 lettre.workspace = true
 mail-parser.workspace = true
 markup5ever_rcdom.workspace = true
+percent-encoding.workspace = true
 rand.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true

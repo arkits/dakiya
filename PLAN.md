@@ -75,7 +75,8 @@ against). Core owns a tokio runtime; the UI awaits its handles.
 
 ## Decisions worth revisiting
 
-- No remote content by default. HTML is shown as formatted text; the original
-  opens separately with remote images blocked.
+- No remote content by default. The app shows HTML in a `WKWebView` with scripts,
+  navigation and storage off. Embedded (`cid:`) images are fetched when shown and
+  not cached. The command line tool turns HTML into text.
 - Nothing is deleted permanently. "Delete" moves to Trash.
 - Plaintext connections are refused except to localhost.

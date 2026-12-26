@@ -16,6 +16,14 @@ gpui = { package = "gpui-unofficial", version = "~1.14.2" }
 gpui_platform = { package = "gpui-platform-gpui-unofficial", version = "~1.14.2", features = ["font-kit"] }
 gpuikit = "0.9"
 
+# The web view for HTML mail
+block2 = "0.6"
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-foundation = "0.3"
+objc2-web-kit = "0.3.2"
+raw-window-handle = "0.6"
+
 # Mail
 async-imap = { version = "0.12", default-features = false, features = ["runtime-tokio"] }
 imap-proto = "0.17"
@@ -56,6 +64,7 @@ toml = "0.9"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 unicode-width = "0.2"
+percent-encoding = "2"
 url = "2"
 utf7-imap = "0.3"
 

@@ -90,6 +90,7 @@ To build the client IDs in, set `DAKIYA_GOOGLE_CLIENT_ID`,
 | `e` | archive |
 | `#` or delete | move to Trash |
 | `u` `s` | read or unread, star |
+| `i` | load remote images |
 | `/` | search, `esc` to leave |
 | `cmd-enter` | send |
 
@@ -126,7 +127,11 @@ Attachments are never cached. Passwords and tokens are in the macOS Keychain.
 
 ## Privacy
 
-Remote images are not loaded unless you open a message in the browser with images.
+HTML messages are shown in a web view without scripts, cookies or navigation, and
+nothing it loads is stored. Remote images stay off until you choose *Load images*
+(`i`), because loading them tells the sender that you opened the message. Links open
+in your browser.
+
 Connections are always encrypted, except to servers on this Mac. Nothing is deleted
 permanently; deleting moves mail to Trash.
 

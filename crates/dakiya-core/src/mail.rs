@@ -11,7 +11,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
 
 use crate::config::{self, Account, Auth, Config, OAuthClient, Protocol, Provider};
 use crate::imap::{Credential, Imap};
-use crate::mime::{self, Body};
+use crate::mime::{self, AttachmentInfo, Body};
 use crate::oauth::{Resource, Tokenizer};
 use crate::pop::Pop;
 use crate::query::Query;
@@ -25,6 +25,8 @@ const PAGE: u32 = 300;
 const MAX_CATCH_UP: usize = 2_000;
 /// Connections per account. Gmail allows 15 in total across all clients.
 const MAX_CONNECTIONS: usize = 4;
+/// Largest embedded image to show, as transferred.
+const MAX_INLINE: u64 = 25 << 20;
 /// Check a pooled connection before reuse if it sat idle this long.
 const STALE: Duration = Duration::from_secs(20);
 
@@ -573,7 +575,10 @@ impl Mail {
     /// The text of a message, from the cache or the server. Doesn't mark it read.
     pub async fn body(&self, id: i64) -> Result<(Envelope, Body)> {
         let e = self.envelope(id)?;
-        if let Some(body) = self.inner.store.body(&e)? {
+        if let Some(body) = self.inner.store.body(&e)?
+            // Cached before content IDs were kept.
+            && !body.attachments.iter().any(|a| a.inline && a.cid.is_none())
+        {
             return Ok((e, body));
         }
         let account = self.account(&e.account)?;
@@ -621,10 +626,24 @@ impl Mail {
     pub async fn save_attachment(&self, id: i64, index: usize, dir: &Path) -> Result<PathBuf> {
         let (e, body) = self.body(id).await?;
         let a = body.attachments.get(index).with_context(|| format!("no attachment {index}"))?;
+        write_new(dir, &mime::safe_file_name(&a.name), &self.download(&e, a).await?)
+    }
+
+    /// The image that the HTML of a message refers to as `cid:…`, with its type.
+    pub async fn inline_image(&self, id: i64, cid: &str) -> Result<(String, Vec<u8>)> {
+        let (e, body) = self.body(id).await?;
+        let cid = percent_encoding::percent_decode_str(cid).decode_utf8_lossy();
+        let a = body.attachments.iter().find(|a| a.cid.as_deref() == Some(&*cid)).context("no such part")?;
+        ensure!(a.mime.starts_with("image/"), "not an image");
+        ensure!(a.size < MAX_INLINE, "too large to show");
+        Ok((a.mime.clone(), self.download(&e, a).await?))
+    }
+
+    async fn download(&self, e: &Envelope, a: &AttachmentInfo) -> Result<Vec<u8>> {
         let account = self.account(&e.account)?;
-        let data = if let Some(n) = a.section.strip_prefix('#') {
+        Ok(if let Some(n) = a.section.strip_prefix('#') {
             let raw = match account.protocol {
-                Protocol::Pop => self.pop_message(&account, &e).await?,
+                Protocol::Pop => self.pop_message(&account, e).await?,
                 Protocol::Imap => {
                     let f = self.folder(e.folder_id)?;
                     let mut c = self.imap(&account).await?;
@@ -642,8 +661,7 @@ impl Mail {
             let raw = c.section(e.uid, &a.section).await?;
             c.done();
             mime::decode_bytes(&raw, &a.encoding)
-        };
-        write_new(dir, &mime::safe_file_name(&a.name), &data)
+        })
     }
 
     /// Write the original HTML, stripped of scripts and (unless asked) remote

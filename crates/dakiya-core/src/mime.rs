@@ -67,6 +67,15 @@ pub struct AttachmentInfo {
     pub encoding: String,
     /// Referenced from the HTML (`cid:`) rather than attached by the sender.
     pub inline: bool,
+    /// Content-ID without its brackets, which the HTML refers to as `cid:…`.
+    #[serde(default)]
+    pub cid: Option<String>,
+}
+
+/// Content-IDs come as `<id>`, but not every sender writes the brackets.
+pub fn content_id(raw: &str) -> Option<String> {
+    let id = raw.trim().trim_start_matches('<').trim_end_matches('>');
+    (!id.is_empty()).then(|| id.to_owned())
 }
 
 fn contacts(a: Option<&Address>) -> Vec<Contact> {
@@ -189,6 +198,7 @@ pub fn parse_message(raw: &[u8]) -> Body {
             section: format!("#{n}"),
             encoding: String::new(),
             inline: part.content_id().is_some() && !part.content_disposition().is_some_and(|d| d.is_attachment()),
+            cid: part.content_id().and_then(content_id),
         });
     }
     body

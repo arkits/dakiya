@@ -4,6 +4,9 @@
 //!         cargo run -p dakiya-app --features drive
 //!
 //! Keys and clicks take the same path as real ones, in the newest window.
+//! `web:FILE` takes a picture of the web view, which `shot` leaves out.
+//! `native:KEY` clicks into the web view and presses a key there, by way of AppKit.
+//! `size:WxH` resizes the window.
 //! `scroll:N` scrolls the message list. `dark` and `light` switch the theme. The app quits after the last step.
 
 use std::time::Duration;
@@ -58,6 +61,13 @@ fn run(step: &str, window: &mut Window, cx: &mut App) {
             Ok(()) => {}
             Err(e) => tracing::error!("{path}: {e:#}"),
         }
+    } else if let Some(path) = step.strip_prefix("web:") {
+        // Drawn by WebKit, so it is missing from `shot`.
+        crate::web::snapshot(window, path);
+    } else if let Some(key) = step.strip_prefix("native:") {
+        crate::web::press(window, key);
+    } else if let Some((w, h)) = step.strip_prefix("size:").and_then(|p| p.split_once('x')) {
+        window.resize(Size { width: px(w.parse().unwrap_or(1180.)), height: px(h.parse().unwrap_or(760.)) });
     } else if step == "dark" || step == "light" {
         crate::theme::apply(if step == "dark" { WindowAppearance::Dark } else { WindowAppearance::Light }, cx);
     } else if let Some(text) = step.strip_prefix("text:") {

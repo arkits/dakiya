@@ -8,8 +8,10 @@ mod view;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Duration;
 
+use dakiya_core::html::{WebPage, WebTheme, web_page};
 use dakiya_core::{Account, Body, Draft, Envelope, Event, Folder, Mail, Role};
 use gpui::prelude::*;
 use gpui::{
@@ -22,6 +24,8 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::task::AbortHandle;
 
 use crate::account_form::{AccountForm, FormEvent};
+use crate::theme::PaletteExt;
+use crate::web::WebPane;
 use crate::{compose, rt, theme};
 
 /// More than the default header limit of a few accounts together. A row is a
@@ -39,7 +43,20 @@ enum Reader {
     Empty,
     Loading,
     Failed(SharedString),
-    Ready { body: Box<Body>, text: Option<Entity<Markdown>>, remote_images: usize },
+    Ready { body: Box<Body>, content: Content },
+}
+
+enum Content {
+    /// Nothing to show.
+    None,
+    Text(Entity<Markdown>),
+    Web {
+        page: WebPage,
+        /// With images from the network.
+        images: bool,
+        /// In the web view.
+        placed: bool,
+    },
 }
 
 struct Search {
@@ -68,6 +85,8 @@ pub struct Mailbox {
     selected: Option<Envelope>,
     reader: Reader,
     _reading: Option<Task<()>>,
+    /// Made for the first HTML message.
+    web: Option<Rc<WebPane>>,
     search_input: Entity<InputState>,
     search: Option<Search>,
     offline: HashMap<String, SharedString>,
@@ -81,6 +100,15 @@ pub struct Mailbox {
     reader_scroll: ScrollHandle,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
+}
+
+fn web_theme(cx: &App) -> WebTheme {
+    let p = cx.palette();
+    let css = |c: gpui::Hsla| {
+        let c = c.to_rgb();
+        format!("rgb({:.0} {:.0} {:.0})", c.r * 255., c.g * 255., c.b * 255.)
+    };
+    WebTheme { dark: p.page.l < 0.5, page: css(p.page), text: css(p.text), link: css(p.accent) }
 }
 
 /// Shown instead of the mailbox when the local data can't be opened.
@@ -113,7 +141,12 @@ impl Mailbox {
                 }
                 _ => {}
             }),
-            cx.observe_window_appearance(window, |_, window, cx| theme::apply(window.appearance(), cx)),
+            cx.observe_window_appearance(window, |this, window, cx| {
+                theme::apply(window.appearance(), cx);
+                if let Reader::Ready { content: Content::Web { images, .. }, .. } = this.reader {
+                    this.rebuild_page(images, cx);
+                }
+            }),
         ];
 
         let mut events = mail.subscribe();
@@ -144,6 +177,7 @@ impl Mailbox {
             selected: None,
             reader: Reader::Empty,
             _reading: None,
+            web: None,
             search_input,
             search: None,
             offline: HashMap::new(),
@@ -402,7 +436,7 @@ impl Mailbox {
         if self.selected.as_ref().is_some_and(|s| s.id == e.id) && !matches!(self.reader, Reader::Failed(_)) {
             return;
         }
-        let (id, unread, mail) = (e.id, e.unread, self.mail.clone());
+        let (id, unread, mail, theme) = (e.id, e.unread, self.mail.clone(), web_theme(cx));
         self.selected = Some(e);
         self.reader = Reader::Loading;
         self.reader_scroll.set_offset(Default::default());
@@ -413,16 +447,22 @@ impl Mailbox {
             let fetch = mail.clone();
             let result = rt::io(async move {
                 let (_, body) = fetch.body(id).await?;
-                let rendered = body.render();
-                let text = (!rendered.is_empty()).then(|| rendered.to_markdown());
-                anyhow::Ok((body, text, rendered.remote_images))
+                let page = body.html.as_ref().map(|html| web_page(html, false, &theme));
+                let text = body.render();
+                let text = (page.is_none() && !text.is_empty()).then(|| text.to_markdown());
+                anyhow::Ok((body, page, text))
             })
             .await;
             let ok = result.is_ok();
             this.update(cx, |this, cx| {
                 this.reader = match result {
-                    Ok((body, text, remote_images)) => {
-                        Reader::Ready { body: Box::new(body), text: text.map(|t| cx.new(|cx| Markdown::new(t, cx))), remote_images }
+                    Ok((body, page, text)) => {
+                        let content = match (page, text) {
+                            (Some(page), _) => Content::Web { page, images: false, placed: false },
+                            (None, Some(t)) => Content::Text(cx.new(|cx| Markdown::new(t, cx))),
+                            (None, None) => Content::None,
+                        };
+                        Reader::Ready { body: Box::new(body), content }
                     }
                     Err(e) => Reader::Failed(format!("{e:#}").into()),
                 };
@@ -434,6 +474,65 @@ impl Mailbox {
             .ok();
         }));
         cx.notify();
+    }
+
+    /// Build the page of the open message again, for other colors or with images.
+    fn rebuild_page(&mut self, remote_images: bool, cx: &mut Context<Self>) {
+        let (Some(e), Reader::Ready { body, .. }) = (&self.selected, &self.reader) else { return };
+        let Some(html) = body.html.clone() else { return };
+        let (id, theme) = (e.id, web_theme(cx));
+        cx.spawn(async move |this, cx| {
+            let page = rt::blocking(move || web_page(&html, remote_images, &theme)).await;
+            this.update(cx, |this, cx| {
+                if let Reader::Ready { content, .. } = &mut this.reader
+                    && this.selected.as_ref().is_some_and(|e| e.id == id)
+                {
+                    *content = Content::Web { page, images: remote_images, placed: false };
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn load_images(&mut self, cx: &mut Context<Self>) {
+        if let Reader::Ready { content: Content::Web { page, images: false, .. }, .. } = &self.reader
+            && page.remote_images > 0
+        {
+            self.rebuild_page(true, cx);
+        }
+    }
+
+    /// Bring the web view in line with the reader.
+    fn update_web(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let covered = self.form.is_some();
+        let (Reader::Ready { content: Content::Web { page, placed, .. }, .. }, Some(e)) = (&mut self.reader, &self.selected) else {
+            return self.web.iter().for_each(|w| w.hide());
+        };
+        if self.web.is_none() {
+            let (this, handle, cx_async) = (cx.weak_entity(), window.window_handle(), cx.to_async());
+            let clicked = move || {
+                let focus = |_, window: &mut Window, cx: &mut App| {
+                    this.update(cx, |this, cx| window.focus(&this.focus, cx)).ok();
+                };
+                handle.update(&mut cx_async.clone(), focus).ok();
+            };
+            self.web = WebPane::new(self.mail.clone(), window, cx, clicked).map(Rc::new);
+        }
+        let Some(web) = &self.web else { return };
+        if !std::mem::replace(placed, true) {
+            web.load(e.id, page, cx.palette().page);
+        }
+        if covered {
+            web.hide();
+        }
+    }
+
+    /// The web view, if a message is in it and nothing covers it.
+    fn page(&self) -> Option<&Rc<WebPane>> {
+        let shown = self.form.is_none() && matches!(self.reader, Reader::Ready { content: Content::Web { .. }, .. });
+        self.web.as_ref().filter(|_| shown)
     }
 
     fn step(&mut self, by: isize, cx: &mut Context<Self>) {
@@ -532,8 +631,9 @@ impl Mailbox {
         .detach();
     }
 
-    /// Open the sender's HTML in the browser, with images if asked.
-    fn show_original(&mut self, images: bool, cx: &mut Context<Self>) {
+    /// Open the sender's HTML in the browser, with images if they are loaded here.
+    fn show_original(&mut self, cx: &mut Context<Self>) {
+        let images = matches!(self.reader, Reader::Ready { content: Content::Web { images: true, .. }, .. });
         let Some(e) = &self.selected else { return };
         let (mail, id) = (self.mail.clone(), e.id);
         self.run(
@@ -548,10 +648,18 @@ impl Mailbox {
     }
 
     fn copy(&mut self, cx: &mut Context<Self>) {
-        if let Reader::Ready { text: Some(text), .. } = &self.reader
+        if let Some(web) = self.page() {
+            web.copy();
+        } else if let Reader::Ready { content: Content::Text(text), .. } = &self.reader
             && let Some(s) = text.read(cx).selected_text()
         {
             cx.write_to_clipboard(ClipboardItem::new_string(s));
+        }
+    }
+
+    fn select_all(&mut self) {
+        if let Some(web) = self.page() {
+            web.select_all();
         }
     }
 

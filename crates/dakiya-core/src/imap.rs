@@ -552,6 +552,7 @@ impl Plan {
             size: other.octets as u64,
             section: section(&path),
             encoding: encoding(&other.transfer_encoding),
+            cid: other.id.as_deref().and_then(mime::content_id),
         });
     }
 }

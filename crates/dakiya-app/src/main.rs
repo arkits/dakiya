@@ -10,6 +10,7 @@ mod password;
 mod rt;
 mod theme;
 mod ui;
+mod web;
 
 use dakiya_core::Mail;
 use gpui::{

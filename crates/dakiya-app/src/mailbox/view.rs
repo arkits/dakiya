@@ -1,15 +1,15 @@
 //! Drawing the main window.
 
-use dakiya_core::{Folder, Role};
+use dakiya_core::{AttachmentInfo, Body, Folder, Role};
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, Div, FontWeight, SharedString, Stateful, Svg, Window, div, px, uniform_list};
+use gpui::{AnyElement, Context, Div, FontWeight, Pixels, SharedString, Stateful, Svg, Window, canvas, div, px, relative, uniform_list};
 use gpuikit::DefaultIcons as Icons;
 use gpuikit::elements::input::input;
 use gpuikit::elements::tooltip::tooltip;
-use gpuikit::input::bindings::Copy;
+use gpuikit::input::bindings::{Copy, SelectAll};
 use gpuikit::markdown::{MarkdownElement, MarkdownStyle};
 
-use super::{Answer, Mailbox, Reader, Root, View};
+use super::{Answer, Content, Mailbox, Reader, Root, View};
 use crate::menu::*;
 use crate::theme::{Palette, PaletteExt, alpha, icon, tool};
 use crate::ui;
@@ -274,7 +274,7 @@ impl Mailbox {
             )
     }
 
-    fn list_pane(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn list_pane(&self, width: Pixels, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let p = cx.palette();
         let shown = self.shown_folders();
         let busy = shown.iter().any(|f| self.syncing.contains(f) || self.loading_older.contains_key(f));
@@ -310,7 +310,7 @@ impl Mailbox {
         let note = self.search.as_ref().filter(|s| !s.notes.is_empty()).map(|s| s.notes.join("\n"));
 
         div()
-            .w(px(350.))
+            .w(width)
             .flex_none()
             .h_full()
             .flex()
@@ -479,7 +479,6 @@ impl Mailbox {
             .flex_col()
             .gap(px(3.))
             .pb(px(14.))
-            .mb(px(18.))
             .border_b_1()
             .border_color(p.line)
             .child(div().pb(px(8.)).text_size(px(20.)).line_height(px(27.)).font_weight(FontWeight::SEMIBOLD).child(subject))
@@ -502,6 +501,8 @@ impl Mailbox {
             .when(!to.is_empty(), |d| d.child(line("To", to)))
             .when(!cc.is_empty(), |d| d.child(line("Cc", cc)));
 
+        let mut above = div().px(px(28.)).pt(px(6.)).flex().flex_col().gap(px(14.)).child(header);
+        let mut web = None;
         let content: AnyElement = match &self.reader {
             Reader::Empty | Reader::Loading => div().text_color(p.dim).child("Loading…").into_any_element(),
             Reader::Failed(e) => div()
@@ -516,90 +517,38 @@ impl Mailbox {
                     }
                 })))
                 .into_any_element(),
-            Reader::Ready { body, text, remote_images } => {
-                let files: Vec<_> =
-                    body.files().map(|(i, a)| (i, a.name.clone(), a.size, a.encoding.eq_ignore_ascii_case("base64"))).collect();
-                let images = *remote_images;
-                let has_html = body.html.is_some();
-                let mut style = MarkdownStyle::new()
-                    .soft_break_as_hard_break(true)
-                    .link_color(p.accent)
-                    .rule_color(p.line)
-                    .block_quote_colors(p.line, p.muted)
-                    .code_colors(p.hover, p.line)
-                    .selection_background(alpha(p.accent, 0.22))
-                    .code_font("Menlo");
-                // Mail uses headings for layout, so keep them close to the text.
-                let text_sizes = [
-                    (&mut style.body, 0.9375),
-                    (&mut style.h1, 1.3),
-                    (&mut style.h2, 1.2),
-                    (&mut style.h3, 1.1),
-                    (&mut style.h4, 1.),
-                    (&mut style.h5, 0.9375),
-                    (&mut style.h6, 0.9375),
-                    (&mut style.code, 0.8125),
-                ];
-                for (text, rems) in text_sizes {
-                    text.size = rems;
+            Reader::Ready { body, content } => {
+                above = above.children(self.attachments(body, cx));
+                if body.truncated {
+                    let note = "This message is very long. Only its beginning is shown.";
+                    above = above.child(div().text_size(px(12.)).text_color(p.dim).child(note));
                 }
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(16.))
-                    .when(!files.is_empty(), |d| {
-                        d.child(div().flex().flex_wrap().gap(px(6.)).children(files.into_iter().map(|(i, name, size, base64)| {
-                            // Sizes are as transferred.
-                            let size = if base64 { size * 3 / 4 } else { size };
-                            div()
-                                .id(("attachment", i))
-                                .h(px(30.))
-                                .max_w(px(320.))
-                                .px(px(10.))
-                                .flex()
-                                .items_center()
-                                .gap(px(7.))
-                                .rounded(px(6.))
-                                .border_1()
-                                .border_color(p.line)
-                                .text_size(px(12.5))
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(p.hover))
-                                .tooltip(tooltip("Save to Downloads"))
-                                .child(icon(Icons::download(), 13., p.muted))
-                                .child(div().min_w_0().truncate().child(SharedString::from(name)))
-                                .child(div().flex_none().text_color(p.dim).child(ui::size(size)))
-                                .on_click(cx.listener(move |this, _, _, cx| this.save_attachment(i, cx)))
-                        })))
-                    })
-                    .when(has_html, |d| {
-                        let what = match images {
-                            0 => None,
-                            1 => Some("1 remote image not loaded.".to_owned()),
-                            n => Some(format!("{n} remote images not loaded.")),
-                        };
-                        d.child(
-                            div().flex().gap(px(6.)).text_size(px(12.)).text_color(p.dim).children(what).child(
-                                div()
-                                    .id("original")
-                                    .text_color(p.muted)
-                                    .cursor_pointer()
-                                    .hover(|s| s.underline())
-                                    .child(if images > 0 { "Open in browser with images" } else { "Open original in browser" })
-                                    .on_click(cx.listener(move |this, _, _, cx| this.show_original(images > 0, cx))),
-                            ),
-                        )
-                    })
-                    .map(|d| match text {
-                        Some(text) => d.child(div().text_size(px(14.)).child(MarkdownElement::new(text.clone()).style(style))),
-                        None => d.child(div().text_color(p.dim).child("This message has no text.")),
-                    })
-                    .when(body.truncated, |d| {
-                        d.child(div().text_size(px(12.)).text_color(p.dim).child("This message is very long. Only its beginning is shown."))
-                    })
-                    .into_any_element()
+                match content {
+                    Content::None => div().text_color(p.dim).child("This message has no text.").into_any_element(),
+                    Content::Text(text) => {
+                        let text = MarkdownElement::new(text.clone()).style(reading_style(p));
+                        div().text_size(px(14.)).child(text).into_any_element()
+                    }
+                    Content::Web { page, images, .. } => {
+                        if page.remote_images > 0 && !images {
+                            above = above.child(self.images_note(page.remote_images, cx));
+                        }
+                        web = self.page().cloned();
+                        div().into_any_element()
+                    }
+                }
             }
         };
+        let is_web = matches!(self.reader, Reader::Ready { content: Content::Web { .. }, .. });
+        if is_web {
+            // The page scrolls by itself, below a header that stays.
+            return pane.child(div().id("header").flex_none().max_h(relative(0.5)).overflow_y_scroll().pb(px(14.)).child(above)).child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .children(web.map(|web| canvas(move |bounds, _, _| web.place(bounds), |_, _, _, _| {}).size_full())),
+            );
+        }
         pane.child(
             div()
                 .id("reader")
@@ -607,13 +556,73 @@ impl Mailbox {
                 .min_h_0()
                 .overflow_y_scroll()
                 .track_scroll(&self.reader_scroll)
-                .child(div().max_w(px(760.)).px(px(28.)).pt(px(6.)).pb(px(48.)).child(header).child(content)),
+                .child(above)
+                .child(div().px(px(28.)).pt(px(18.)).pb(px(48.)).child(content)),
         )
+    }
+
+    fn images_note(&self, count: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let p = cx.palette();
+        let what = if count == 1 { "1 remote image not loaded.".to_owned() } else { format!("{count} remote images not loaded.") };
+        let action =
+            |id: &'static str, label: &'static str| div().id(id).text_color(p.text).cursor_pointer().hover(|s| s.underline()).child(label);
+        div().flex().gap(px(8.)).text_size(px(12.)).text_color(p.dim).child(what).child(
+            action("load-images", "Load images")
+                .tooltip(tooltip("Tells the sender that you opened this (i)"))
+                .on_click(cx.listener(|this, _, _, cx| this.load_images(cx))),
+        )
+    }
+
+    fn attachments(&self, body: &Body, cx: &mut Context<Self>) -> Option<Div> {
+        let p = cx.palette();
+        // Sizes are as transferred.
+        let size = |a: &AttachmentInfo| if a.encoding.eq_ignore_ascii_case("base64") { a.size * 3 / 4 } else { a.size };
+        let files: Vec<_> = body.files().map(|(i, a)| (i, a.name.clone(), size(a))).collect();
+        (!files.is_empty()).then(|| {
+            div().flex().flex_wrap().gap(px(6.)).children(files.into_iter().map(|(i, name, size)| {
+                div()
+                    .id(("attachment", i))
+                    .h(px(30.))
+                    .max_w(px(320.))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap(px(7.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(p.line)
+                    .text_size(px(12.5))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(p.hover))
+                    .tooltip(tooltip("Save to Downloads"))
+                    .child(icon(Icons::download(), 13., p.muted))
+                    .child(div().min_w_0().truncate().child(SharedString::from(name)))
+                    .child(div().flex_none().text_color(p.dim).child(ui::size(size)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.save_attachment(i, cx)))
+            }))
+        })
     }
 }
 
+fn reading_style(p: Palette) -> MarkdownStyle {
+    let mut style = MarkdownStyle::new()
+        .soft_break_as_hard_break(true)
+        .link_color(p.accent)
+        .rule_color(p.line)
+        .block_quote_colors(p.line, p.muted)
+        .code_colors(p.hover, p.line)
+        .selection_background(alpha(p.accent, 0.22))
+        .code_font("Menlo");
+    style.body.size = 0.9375;
+    style.code.size = 0.8125;
+    style
+}
+
 impl Render for Mailbox {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.update_web(window, cx);
+        // Longer subjects when there is room for them.
+        let list_width = (window.viewport_size().width * 0.26).clamp(px(340.), px(520.));
         let p = cx.palette();
         let root = div()
             .id("mailbox")
@@ -647,11 +656,13 @@ impl Render for Mailbox {
             .on_action(cx.listener(|this, _: &Trash, _, cx| this.file(true, cx)))
             .on_action(cx.listener(|this, _: &ToggleRead, _, cx| this.toggle_read(cx)))
             .on_action(cx.listener(|this, _: &ToggleStar, _, cx| this.toggle_star(cx)))
-            .on_action(cx.listener(|this, _: &ShowOriginal, _, cx| this.show_original(false, cx)))
+            .on_action(cx.listener(|this, _: &ShowOriginal, _, cx| this.show_original(cx)))
+            .on_action(cx.listener(|this, _: &LoadImages, _, cx| this.load_images(cx)))
             .on_action(cx.listener(|this, _: &Copy, _, cx| this.copy(cx)))
+            .on_action(cx.listener(|this, _: &SelectAll, _, _| this.select_all()))
             .on_action(cx.listener(|this, _: &Back, window, cx| this.back(window, cx)))
             .child(self.sidebar(cx))
-            .child(self.list_pane(cx))
+            .child(self.list_pane(list_width, cx))
             .child(self.reader_pane(cx))
             .children(self.form.as_ref().map(|(form, _)| {
                 div()

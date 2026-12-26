@@ -286,7 +286,7 @@ impl Walker {
 
     fn image(&mut self, node: &Handle, s: &Style) {
         let src = attr(node, "src").unwrap_or_default();
-        if src.trim_start().get(..4).is_some_and(|p| p.eq_ignore_ascii_case("http")) || src.trim_start().starts_with("//") {
+        if is_remote(&src) {
             self.remote_images += 1;
         }
         let alt = attr(node, "alt").unwrap_or_default();
@@ -557,39 +557,148 @@ fn printable(mut s: String) -> String {
     s
 }
 
-/// The original HTML, made safe to open in a browser: no scripts, no forms, no
-/// redirects, and no network access unless `remote_images` is set.
-pub fn safe_document(html: &str, remote_images: bool) -> String {
-    let dom = parse(html);
+const DROPPED: [&str; 11] = ["script", "meta", "base", "link", "iframe", "frame", "frameset", "object", "embed", "applet", "noscript"];
+
+/// Take out everything that could run, submit, redirect or load a document.
+fn sanitize(dom: &RcDom) {
     let mut stack = vec![dom.document.clone()];
     while let Some(node) = stack.pop() {
-        node.children.borrow_mut().retain(|c| match &c.data {
-            NodeData::Element { name, .. } => !matches!(
-                &*name.local.to_ascii_lowercase(),
-                "script" | "meta" | "base" | "link" | "iframe" | "frame" | "frameset" | "object" | "embed" | "form" | "applet" | "noscript"
-            ),
-            NodeData::Comment { .. } | NodeData::ProcessingInstruction { .. } => false,
-            _ => true,
-        });
+        // Reversed, so that the next child is the last element.
+        let mut rest: Vec<Handle> = node.children.borrow_mut().drain(..).rev().collect();
+        let mut kept = Vec::with_capacity(rest.len());
+        while let Some(c) = rest.pop() {
+            match &c.data {
+                NodeData::Element { name, .. } => {
+                    let name = name.local.to_ascii_lowercase();
+                    if &*name == "form" {
+                        // Some newsletters are one big form. Only what is in it counts.
+                        rest.extend(c.children.borrow_mut().drain(..).rev());
+                    } else if !DROPPED.contains(&&*name) {
+                        kept.push(c);
+                    }
+                }
+                NodeData::Comment { .. } | NodeData::ProcessingInstruction { .. } => {}
+                _ => kept.push(c),
+            }
+        }
+        *node.children.borrow_mut() = kept;
         if let NodeData::Element { attrs, .. } = &node.data {
             attrs.borrow_mut().retain(|a| {
                 let name = a.name.local.to_ascii_lowercase();
-                !name.starts_with("on") && (!matches!(&*name, "href" | "action" | "formaction") || safe_link(&a.value).is_some())
+                !name.starts_with("on")
+                    && &*name != "ping"
+                    && (!matches!(&*name, "href" | "action" | "formaction") || safe_link(&a.value).is_some())
             });
         }
         stack.extend(node.children.borrow().iter().cloned());
     }
-    let mut body = Vec::new();
+}
+
+fn serialize(dom: &RcDom) -> String {
+    let mut out = Vec::new();
     let opts = html5ever::serialize::SerializeOpts::default();
-    html5ever::serialize(&mut body, &markup5ever_rcdom::SerializableHandle::from(dom.document.clone()), opts)
+    html5ever::serialize(&mut out, &markup5ever_rcdom::SerializableHandle::from(dom.document.clone()), opts)
         .expect("writing to memory cannot fail");
-    let img = if remote_images { "data: https: http:" } else { "data:" };
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The first thing in a document, so that it applies to all of it.
+fn policy(images: &str, more: &str) -> String {
     format!(
         "<!doctype html><meta charset=\"utf-8\">\
-         <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src {img}; form-action 'none'; base-uri 'none'\">\
-         <meta name=\"referrer\" content=\"no-referrer\">{}",
-        String::from_utf8_lossy(&body)
+         <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src {images}; form-action 'none'; base-uri 'none'{more}\">\
+         <meta name=\"referrer\" content=\"no-referrer\">"
     )
+}
+
+/// The original HTML, made safe to open in a browser: no scripts, no forms, no
+/// redirects, and no network access unless `remote_images` is set.
+pub fn safe_document(html: &str, remote_images: bool) -> String {
+    let dom = parse(html);
+    sanitize(&dom);
+    policy(if remote_images { "data: https: http:" } else { "data:" }, "") + &serialize(&dom)
+}
+
+/// CSS colors of the window around a [`WebPage`].
+#[derive(Debug, Clone)]
+pub struct WebTheme {
+    pub dark: bool,
+    pub page: String,
+    pub text: String,
+    pub link: String,
+}
+
+/// A message as its sender designed it, for the app's web view.
+#[derive(Debug, Clone)]
+pub struct WebPage {
+    pub document: String,
+    /// Show it with a dark appearance.
+    pub dark: bool,
+    /// Images that load from the network, shown or not.
+    pub remote_images: usize,
+}
+
+/// Like [`safe_document`], with `cid:` images allowed and styled to fit the app.
+pub fn web_page(html: &str, remote_images: bool, theme: &WebTheme) -> WebPage {
+    let dom = parse(html);
+    sanitize(&dom);
+    let count = count_remote(&dom.document);
+
+    let lower = html.to_ascii_lowercase();
+    // Colors only work together. If the sender chose any, leave all of them alone
+    // and use a light page, unless the message says it has a dark version.
+    let colored = ["color:", "color=", "background:", "background-", "background="].iter().any(|w| lower.contains(w));
+    let adapts = lower.contains("prefers-color-scheme") && lower.replace("prefers-color-scheme", "").contains("color-scheme");
+    let dark = theme.dark && (!colored || adapts);
+    // Newsletters are built from tables and bring their own spacing.
+    let laid_out = lower.contains("<table");
+
+    let mut css = format!(
+        ":root{{color-scheme:{}}}html{{font:14px -apple-system,system-ui,sans-serif}}body{{overflow-wrap:break-word}}",
+        if dark { "dark" } else { "light" }
+    );
+    if !colored {
+        let WebTheme { page, text, link, .. } = theme;
+        css += &format!("html{{line-height:1.5}}body{{background:{page};color:{text}}}a{{color:{link}}}");
+    }
+    if !laid_out {
+        css += "body{margin:2px 28px 40px}img{max-width:100%;height:auto}pre{white-space:pre-wrap}";
+    }
+    // The system doesn't let apps load anything unencrypted anyway.
+    let images = if remote_images { "data: cid: https:" } else { "data: cid:" };
+    let head = policy(images, "; upgrade-insecure-requests");
+    WebPage { document: format!("{head}<style>{css}</style>{}", serialize(&dom)), dark, remote_images: count }
+}
+
+fn is_remote(url: &str) -> bool {
+    let url = url.trim_start();
+    url.starts_with("//") || url.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("http"))
+}
+
+fn count_remote(document: &Handle) -> usize {
+    let in_css = |css: &str| css.split("url(").skip(1).filter(|u| is_remote(u.trim_start_matches(['"', '\'', ' ']))).count();
+    let mut count = 0;
+    let mut stack = vec![document.clone()];
+    while let Some(node) = stack.pop() {
+        if let NodeData::Element { name, attrs, .. } = &node.data {
+            for a in attrs.borrow().iter() {
+                match &*a.name.local {
+                    "src" | "background" => count += is_remote(&a.value) as usize,
+                    "style" => count += in_css(&a.value),
+                    _ => {}
+                }
+            }
+            if &*name.local == "style" {
+                for c in node.children.borrow().iter() {
+                    if let NodeData::Text { contents } = &c.data {
+                        count += in_css(&contents.borrow());
+                    }
+                }
+            }
+        }
+        stack.extend(node.children.borrow().iter().cloned());
+    }
+    count
 }
 
 #[cfg(test)]
@@ -672,6 +781,28 @@ mod tests {
             assert!(!d.contains(bad), "{bad} in {d}");
         }
         assert!(safe_document("", true).contains("img-src data: https:"));
+    }
+
+    #[test]
+    fn forms_leave_their_content() {
+        let d = safe_document("<form><p>a</p><form><script>1</script></form><b>b</b></form><p>c</p>", false);
+        assert!(d.contains("<p>a</p><b>b</b><p>c</p>"), "{d}");
+    }
+
+    #[test]
+    fn web_pages_fit_the_app() {
+        let theme = WebTheme { dark: true, page: "#111".into(), text: "#eee".into(), link: "red".into() };
+        let plain = web_page("<p>hi", false, &theme);
+        assert!(plain.dark && plain.document.contains("background:#111") && plain.document.contains("img-src data: cid:;"));
+
+        let html = "<style>.x{background:url('https://t.example/b.png')}</style><table><td background='//t.example/c.png'><img src=cid:a><img src=https://t.example/1.png>";
+        let designed = web_page(html, true, &theme);
+        assert!(!designed.dark && !designed.document.contains("#111") && designed.document.contains("img-src data: cid: https:;"));
+        assert_eq!(designed.remote_images, 3);
+
+        let media = "<style>@media (prefers-color-scheme: dark){p{color:#fff}}</style><p>hi";
+        assert!(!web_page(media, false, &theme).dark);
+        assert!(web_page(&format!("<meta name='color-scheme' content='light dark'>{media}"), false, &theme).dark);
     }
 
     #[test]

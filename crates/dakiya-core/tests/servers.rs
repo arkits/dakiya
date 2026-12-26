@@ -219,6 +219,18 @@ async fn reading_downloads_only_text() {
 
     let html = std::fs::read_to_string(f.mail.export_html(e.id, false).await.unwrap()).unwrap();
     assert!(html.contains("img-src data:;"));
+
+    raw.append(
+        "INBOX",
+        "From: a@example.com\nSubject: Inline\nMIME-Version: 1.0\nContent-Type: multipart/related; boundary=r\n\n\
+--r\nContent-Type: text/html\n\n<img src=\"cid:logo%40x\">\n\
+--r\nContent-Type: image/png\nContent-ID: <logo@x>\nContent-Disposition: inline\nContent-Transfer-Encoding: base64\n\niVBORw0KGgo=\n--r--\n",
+    )
+    .await;
+    f.mail.sync_account("t").await.unwrap();
+    let e = f.mail.list(&[f.inbox()], 5, 0).unwrap().into_iter().find(|e| e.subject == "Inline").unwrap();
+    assert_eq!(f.mail.inline_image(e.id, "logo%40x").await.unwrap(), ("image/png".to_owned(), b"\x89PNG\r\n\x1a\n".to_vec()));
+    assert!(f.mail.inline_image(e.id, "other").await.is_err());
 }
 
 #[tokio::test(flavor = "multi_thread")]
