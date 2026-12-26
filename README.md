@@ -32,13 +32,14 @@ Certificates > + > Apple Development. `bundle.sh` uses it from then on.
 ## Accounts
 
 Add accounts under Settings > Accounts (`cmd-,`), or with `dakiya account add`. Each
-account can have a signature.
+account can have a signature, and has a color that marks its mail in *All inboxes*.
+Click an account in the sidebar to hide or show its folders.
 
-### Migadu, or any other host
+### Any other host
 
-Choose *Migadu / other* and enter your address and mailbox password. Migadu's servers
-are filled in. For another host, replace them as `host:port`. Ports 143, 110, 587 and
-25 use STARTTLS, everything else TLS.
+Choose *Other* and enter your address and mailbox password. dakiya fills in the servers
+it expects for your domain, as `host:port`. Replace them if your provider names others.
+Ports 143, 110, 587 and 25 use STARTTLS, everything else TLS.
 
 Pick IMAP unless you have a reason not to. POP works too, but it has no folders, no
 server search, and no way to archive or delete. Opening a message over POP downloads
@@ -140,8 +141,12 @@ Attachments are never cached. Passwords and tokens are in the macOS Keychain.
 HTML messages are shown in a web view without scripts, cookies or navigation, and
 nothing it loads is stored. Links open in your browser.
 
-Remote images load by default, always encrypted. That can tell the sender that you opened
-the message, and from which IP address. To decide for each message instead, turn off
+Trackers are taken out before a message is shown: images too small to see, hidden ones,
+and those of more than eighty known mail trackers. The message says how many there were.
+
+Other remote images load by default, always encrypted. They can still tell the sender that
+you opened the message, and from which IP address, because any image can have an address
+made just for you. To decide for each message instead, turn off
 *Load images* in Settings > Reading. In Junk they never load until you ask.
 
 Connections are always encrypted, except to servers on this Mac. Nothing is deleted

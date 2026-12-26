@@ -36,6 +36,7 @@ fn main() {
     app.run(move |cx: &mut App| {
         gpuikit::init(cx);
         theme::apply(cx.window_appearance(), cx);
+        cx.set_reduce_motion(native::reduce_motion());
         menu::install(cx);
         // One main window: closing it quits, unless a message is being written.
         cx.on_window_closed(|cx, _| {

@@ -11,6 +11,8 @@ use html5ever::{ParseOpts, parse_document};
 use markup5ever_rcdom::{Handle, NodeData, RcDom};
 use url::Url;
 
+use crate::trackers;
+
 /// Newsletters nest tables dozens deep; hostile mail nests thousands.
 const MAX_DEPTH: usize = 300;
 
@@ -170,12 +172,12 @@ struct Walker {
     remote_images: usize,
 }
 
-fn attr(node: &Handle, name: &str) -> Option<String> {
+pub(crate) fn attr(node: &Handle, name: &str) -> Option<String> {
     let NodeData::Element { attrs, .. } = &node.data else { return None };
     attrs.borrow().iter().find(|a| &*a.name.local == name).map(|a| a.value.to_string())
 }
 
-fn hidden(node: &Handle) -> bool {
+pub(crate) fn hidden(node: &Handle) -> bool {
     if attr(node, "hidden").is_some() {
         return true;
     }
@@ -612,10 +614,11 @@ fn policy(images: &str, more: &str) -> String {
 }
 
 /// The original HTML, made safe to open in a browser: no scripts, no forms, no
-/// redirects, and no network access unless `remote_images` is set.
+/// redirects, no trackers, and no network access unless `remote_images` is set.
 pub fn safe_document(html: &str, remote_images: bool) -> String {
     let dom = parse(html);
     sanitize(&dom);
+    trackers::strip(&dom.document);
     policy(if remote_images { "data: https: http:" } else { "data:" }, "") + &serialize(&dom)
 }
 
@@ -636,12 +639,15 @@ pub struct WebPage {
     pub dark: bool,
     /// Images that load from the network, shown or not.
     pub remote_images: usize,
+    /// Whose tracking pixels were taken out, one name for each.
+    pub trackers: Vec<String>,
 }
 
 /// Like [`safe_document`], with `cid:` images allowed and styled to fit the app.
 pub fn web_page(html: &str, remote_images: bool, theme: &WebTheme) -> WebPage {
     let dom = parse(html);
     sanitize(&dom);
+    let trackers = trackers::strip(&dom.document);
     let count = count_remote(&dom.document);
 
     let lower = html.to_ascii_lowercase();
@@ -667,10 +673,10 @@ pub fn web_page(html: &str, remote_images: bool, theme: &WebTheme) -> WebPage {
     // The system doesn't let apps load anything unencrypted anyway.
     let images = if remote_images { "data: cid: https:" } else { "data: cid:" };
     let head = policy(images, "; upgrade-insecure-requests");
-    WebPage { document: format!("{head}<style>{css}</style>{}", serialize(&dom)), dark, remote_images: count }
+    WebPage { document: format!("{head}<style>{css}</style>{}", serialize(&dom)), dark, remote_images: count, trackers }
 }
 
-fn is_remote(url: &str) -> bool {
+pub(crate) fn is_remote(url: &str) -> bool {
     let url = url.trim_start();
     url.starts_with("//") || url.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("http"))
 }

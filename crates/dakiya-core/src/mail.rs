@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
 
-use crate::config::{self, Account, Auth, Config, OAuthClient, Protocol, Provider, Settings, Storage};
+use crate::config::{self, Account, AccountColor, Auth, Config, OAuthClient, Protocol, Provider, Settings, Storage};
 use crate::imap::{Credential, Imap};
 use crate::mime::{self, AttachmentInfo, Body};
 use crate::net::Rejected;
@@ -215,6 +215,16 @@ impl Mail {
         Ok(())
     }
 
+    pub fn set_color(&self, id: &str, color: AccountColor) -> Result<()> {
+        let id = self.account(id)?.id;
+        self.update_config(|c| {
+            c.accounts.iter_mut().filter(|a| a.id == id).for_each(|a| a.color = Some(color));
+            Ok(())
+        })?;
+        self.emit(Event::Settings);
+        Ok(())
+    }
+
     pub fn set_oauth_client(&self, provider: Provider, client: OAuthClient) -> Result<()> {
         self.update_config(|c| {
             match provider {
@@ -306,6 +316,7 @@ impl Mail {
         self.update_config(|c| {
             c.accounts.retain(|a| a.id != account.id);
             c.settings.default_account.take_if(|id| *id == account.id);
+            c.settings.collapsed.retain(|id| *id != account.id);
             Ok(())
         })?;
         self.inner.pools.lock().unwrap().remove(&account.id);

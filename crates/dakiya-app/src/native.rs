@@ -8,7 +8,7 @@ use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_cl
 use objc2_app_kit::{
     NSApplication, NSAutoresizingMaskOptions, NSColor, NSImage, NSSplitViewController, NSSplitViewItem, NSToolbar, NSToolbarDelegate,
     NSToolbarDisplayMode, NSToolbarItem, NSToolbarItemIdentifier, NSView, NSViewController, NSWindow, NSWindowOrderingMode,
-    NSWindowToolbarStyle,
+    NSWindowToolbarStyle, NSWorkspace,
 };
 use objc2_foundation::{NSArray, NSBundle, NSData, NSDistributedNotificationCenter, NSString, NSUserDefaults, ns_string};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -71,6 +71,11 @@ impl Sidebar {
             self.item.setCollapsed(!shown);
         }
     }
+}
+
+/// Whether people asked the system for less animation.
+pub fn reduce_motion() -> bool {
+    NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
 }
 
 /// The number on the Dock icon.

@@ -41,7 +41,7 @@ IMAP and `--pop` opts in to POP.
 | --- | --- | --- | --- |
 | Gmail | IMAP | SMTP | OAuth (`https://mail.google.com/`) or app password |
 | Outlook.com | IMAP | Microsoft Graph `sendMail` | OAuth |
-| Migadu or any other host | IMAP or POP | SMTP | password |
+| Any other host | IMAP or POP | SMTP | password |
 
 - OAuth is the system browser + PKCE + a loopback redirect. No embedded webview.
 - Outlook sends through Graph because Microsoft disables SMTP AUTH on newer
@@ -76,8 +76,14 @@ against). Core owns a tokio runtime; the UI awaits its handles.
 ## Decisions worth revisiting
 
 - Remote images load by default, over TLS only, except in Junk; a setting turns them
-  off. The app shows HTML in a `WKWebView` with scripts, navigation and storage off. Embedded (`cid:`) images are fetched when shown and
-  not cached. The command line tool turns HTML into text.
+  off. The app shows HTML in a `WKWebView` with scripts, navigation and storage off.
+  Embedded (`cid:`) images are fetched when shown and not cached. The command line tool turns HTML into text.
+- Trackers are blanked in the document (`trackers.rs`), not hidden: a web view loads
+  images it doesn't show. They are found by size, by being hidden, and by a list of
+  known addresses. Ordinary images with an address per recipient can't be told apart;
+  only loading them through a proxy would help against those.
+- The servers of other hosts are guessed from the domain, and from its MX record for a
+  few big ones (`discover.rs`).
 - Gmail's tabs aren't IMAP folders. Each is a search of the inbox
   (`X-GM-RAW "category:…"`) with a cached window of its own, so *Primary* reaches
   back as far as it needs to without loading everything in between. *Primary* is

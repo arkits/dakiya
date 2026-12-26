@@ -1,8 +1,12 @@
 //! Drawing the main window.
 
-use dakiya_core::{AttachmentInfo, Body, Folder, Role};
+use dakiya_core::{Account, AttachmentInfo, Body, Folder, Role};
+use std::time::{Duration, Instant};
+
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, Div, FontWeight, Pixels, SharedString, Stateful, Svg, Window, canvas, div, px, relative, uniform_list};
+use gpui::{
+    AnyElement, App, Context, Div, FontWeight, Pixels, SharedString, Stateful, Svg, Window, canvas, div, px, relative, uniform_list,
+};
 use gpuikit::DefaultIcons as Icons;
 use gpuikit::elements::input::input;
 use gpuikit::elements::tooltip::tooltip;
@@ -17,7 +21,7 @@ use crate::ui;
 /// Height of the strip that holds the window buttons and the toolbars.
 const TOP: f32 = 52.;
 const ROW: f32 = 56.;
-pub const SIDEBAR: f32 = 216.;
+pub const SIDEBAR: f32 = 236.;
 /// Room for the window buttons.
 const LIGHTS: f32 = 84.;
 
@@ -95,6 +99,57 @@ impl Mailbox {
             .on_click(cx.listener(move |this, _, window, cx| this.open_view(view, window, cx)))
     }
 
+    /// The heading above an account's folders, which hides and shows them.
+    fn account_row(&self, i: usize, a: &Account, several: bool, collapsed: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let p = cx.palette();
+        let inboxes = self.folders.iter().filter(|f| f.role == Role::Inbox && f.account == a.id);
+        let unread: u32 = inboxes.map(|f| self.inbox_unread(f)).sum();
+        // The open folder may be one of those that are hidden.
+        let inside = matches!(self.view, View::Folder(id) if self.folder(id).is_some_and(|f| f.account == a.id));
+        let on = collapsed && inside && self.search.is_none();
+        let (id, toggled) = (a.id.clone(), a.id.clone());
+        let settings = div()
+            .id("settings")
+            .flex_none()
+            .child(match self.offline.get(&a.id) {
+                Some(_) => icon(Icons::exclamation_triangle(), 12., p.accent),
+                None => icon(Icons::gear(), 12., p.muted).invisible().group_hover("account", |s| s.visible()),
+            })
+            .tooltip(tooltip(self.offline.get(&a.id).cloned().unwrap_or_else(|| "Account settings".into())))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.open_account(&id, cx);
+            }));
+        div()
+            .id(("account", i))
+            .group("account")
+            .flex_none()
+            .mx(px(8.))
+            .mt(px(if several { if i > 0 && collapsed { 2. } else { 12. } } else { 0. }))
+            .mb(px(2.))
+            .px(px(8.))
+            .h(px(26.))
+            .flex()
+            .items_center()
+            .gap(px(7.))
+            .rounded(px(6.))
+            .text_size(px(11.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(p.muted)
+            .when(on, |d| d.bg(p.selected))
+            .when(several, |d| {
+                // As wide as the icons of the folders below.
+                let dot = div().w(px(14.)).flex_none().flex().justify_center().child(ui::dot(p.account(a.color())));
+                d.cursor_pointer().when(!on, |d| d.hover(move |s| s.bg(p.hover))).child(dot).on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_account(&toggled, cx);
+                }))
+            })
+            .child(div().flex_1().min_w_0().truncate().child(SharedString::from(a.email.clone())))
+            .child(settings)
+            .when(collapsed && unread > 0, |d| d.child(div().flex_none().child(unread.to_string())))
+            .when(several, |d| d.child(icon(if collapsed { Icons::chevron_right() } else { Icons::chevron_down() }, 12., p.dim)))
+    }
+
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let p = cx.palette();
         let mut rows: Vec<AnyElement> = Vec::new();
@@ -105,39 +160,13 @@ impl Mailbox {
             );
         }
         for (i, a) in self.accounts.iter().enumerate() {
-            let offline = self.offline.get(&a.id).cloned();
-            let id = a.id.clone();
-            rows.push(
-                div()
-                    .id(("account", i))
-                    .group("account")
-                    .flex_none()
-                    .mx(px(8.))
-                    .mt(px(if i == 0 && self.accounts.len() == 1 { 0. } else { 14. }))
-                    .mb(px(2.))
-                    .px(px(8.))
-                    .h(px(24.))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(p.muted)
-                    .hover(move |s| s.bg(p.hover))
-                    .child(div().flex_1().min_w_0().truncate().child(SharedString::from(a.email.clone())))
-                    .map(|d| match offline {
-                        Some(e) => d.child(icon(Icons::exclamation_triangle(), 12., p.accent)).tooltip(tooltip(e)),
-                        None => d.child(div().flex_none().invisible().group_hover("account", |s| s.visible()).child(icon(
-                            Icons::gear(),
-                            12.,
-                            p.muted,
-                        ))),
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| this.open_account(&id, cx)))
-                    .into_any_element(),
-            );
+            // With a single account there is nothing to make room for.
+            let several = self.accounts.len() > 1;
+            let collapsed = several && self.settings.collapsed.contains(&a.id);
+            rows.push(self.account_row(i, a, several, collapsed, cx).into_any_element());
+            if collapsed {
+                continue;
+            }
             for f in self.folders.iter().filter(|f| f.account == a.id && f.role != Role::Category) {
                 // Only where it means "to do": not in Trash, Sent or All Mail.
                 let unread = match f.role {
@@ -232,6 +261,7 @@ impl Mailbox {
         } else {
             None
         };
+        let color = self.account_color(&e.account).map_or(p.dim, |c| p.account(c));
         let row = e.clone();
         div()
             .id(("message", e.id as usize))
@@ -292,11 +322,7 @@ impl Mailbox {
                                     .text_size(px(12.5))
                                     .text_color(p.muted)
                                     .child(div().flex_1().min_w_0().truncate().when(e.unread, |d| d.text_color(p.text)).child(subject))
-                                    .children(
-                                        place.map(|n| {
-                                            div().flex_none().max_w(px(90.)).truncate().text_size(px(11.)).text_color(p.dim).child(n)
-                                        }),
-                                    )
+                                    .children(place.map(|n| ui::tag(n, color)))
                                     .when(e.answered, |d| d.child(icon(Icons::arrow_left(), 11., p.dim)))
                                     .when(e.has_attachments, |d| d.child(icon(Icons::file(), 11., p.dim)))
                                     .when(e.flagged, |d| d.child(icon(Icons::star_filled(), 11., p.star))),
@@ -309,6 +335,7 @@ impl Mailbox {
         let p = cx.palette();
         let shown = self.shown_folders();
         let busy = shown.iter().any(|f| self.syncing.contains(f) || self.loading_older.contains_key(f));
+        let rows = self.rows().len();
         let (title, detail): (SharedString, SharedString) = match (&self.search, self.view) {
             (Some(s), _) => {
                 let scope = self.search_scope().and_then(|id| self.accounts.iter().find(|a| a.id == id)).map(|a| a.email.clone());
@@ -327,16 +354,15 @@ impl Mailbox {
                     _ => "Inbox".into(),
                 };
                 let total: u32 = folders.iter().map(|f| f.total).sum();
-                (title, if busy { "Checking…".into() } else { format!("{total}").into() })
+                let checking = busy || (rows == 0 && self.awaiting_mail(busy));
+                (title, if checking { "Checking…".into() } else { format!("{total}").into() })
             }
         };
-        let rows = self.rows().len();
         let empty = match &self.search {
-            Some(s) if s.running => "Searching…",
-            Some(_) => "Nothing found",
-            None if busy || (self.folders.is_empty() && self.offline.is_empty()) => "Checking for mail…",
-            None if self.reloading => "",
-            None => "No messages",
+            Some(s) if s.running => None,
+            Some(_) => Some("Nothing found"),
+            None if self.reloading || self.awaiting_mail(busy) => None,
+            None => Some("No messages"),
         };
         let note = self.search.as_ref().filter(|s| !s.notes.is_empty()).map(|s| s.notes.join("\n"));
 
@@ -409,7 +435,10 @@ impl Mailbox {
             }))
             .child(div().flex_1().min_h_0().map(|d| {
                 if rows == 0 {
-                    return d.child(blank(empty, p));
+                    return match empty {
+                        Some(text) => d.child(blank(text, p)),
+                        None => d.overflow_hidden().child(waiting_rows(self.asked, p, cx)),
+                    };
                 }
                 d.child(
                     uniform_list(
@@ -437,6 +466,19 @@ impl Mailbox {
                     .line_height(px(17.))
                     .child(text.clone())
             }))
+    }
+
+    /// Whether a list without rows is about to get some.
+    fn awaiting_mail(&self, busy: bool) -> bool {
+        if self.folders.is_empty() {
+            return self.offline.is_empty();
+        }
+        let shown = self.shown_folders();
+        shown.iter().filter_map(|id| self.folder(*id)).any(|f| {
+            // An inbox is also checked without being asked for.
+            let coming = busy || (f.role == Role::Inbox && !self.offline.contains_key(&f.account));
+            coming && (f.total > 0 || f.uid_validity == 0)
+        })
     }
 
     fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -529,7 +571,8 @@ impl Mailbox {
                             .child(SharedString::from(e.sender().to_owned())),
                     )
                     .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(p.dim).children(address))
-                    .child(div().flex_none().text_size(px(12.)).text_color(p.dim).child(ui::long_date(e.date))),
+                    .child(div().flex_none().text_size(px(12.)).text_color(p.dim).child(ui::long_date(e.date)))
+                    .children(self.account_color(&e.account).map(|c| ui::tag(e.account.clone(), p.account(c)))),
             )
             .when(!to.is_empty(), |d| d.child(line("To", to)))
             .when(!cc.is_empty(), |d| d.child(line("Cc", cc)));
@@ -537,7 +580,8 @@ impl Mailbox {
         let mut above = div().px(px(28.)).pt(px(6.)).flex().flex_col().gap(px(14.)).child(header);
         let mut web = None;
         let content: AnyElement = match &self.reader {
-            Reader::Empty | Reader::Loading => div().text_color(p.dim).child("Loading…").into_any_element(),
+            Reader::Empty => div().into_any_element(),
+            Reader::Loading(since) => waiting_text(e.id, *since, p, cx).into_any_element(),
             Reader::Failed(e) => div()
                 .flex()
                 .flex_col()
@@ -563,8 +607,9 @@ impl Mailbox {
                         div().text_size(px(14.)).child(text).into_any_element()
                     }
                     Content::Web { page, images, .. } => {
-                        if page.remote_images > 0 && !images {
-                            above = above.child(self.images_note(page.remote_images, cx));
+                        let images = if *images { 0 } else { page.remote_images };
+                        if images > 0 || !page.trackers.is_empty() {
+                            above = above.child(self.privacy_note(images, &page.trackers, cx));
                         }
                         web = self.page().cloned();
                         div().into_any_element()
@@ -594,16 +639,37 @@ impl Mailbox {
         )
     }
 
-    fn images_note(&self, count: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// What was kept from loading.
+    fn privacy_note(&self, images: usize, trackers: &[String], cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let p = cx.palette();
-        let what = if count == 1 { "1 remote image not loaded.".to_owned() } else { format!("{count} remote images not loaded.") };
-        let action =
-            |id: &'static str, label: &'static str| div().id(id).text_color(p.text).cursor_pointer().hover(|s| s.underline()).child(label);
-        div().flex().gap(px(8.)).text_size(px(12.)).text_color(p.dim).child(what).child(
-            action("load-images", "Load images")
-                .tooltip(tooltip("Tells the sender that you opened this (i)"))
-                .on_click(cx.listener(|this, _, _, cx| this.load_images(cx))),
-        )
+        let blocked = (!trackers.is_empty()).then(|| {
+            let mut who: Vec<&str> = trackers.iter().map(String::as_str).collect();
+            who.sort_unstable();
+            who.dedup();
+            let count = if trackers.len() == 1 { "1 tracker blocked".to_owned() } else { format!("{} trackers blocked", trackers.len()) };
+            div()
+                .id("trackers")
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .child(icon(Icons::eye_none(), 13., p.dim))
+                .child(count)
+                .tooltip(tooltip(format!("Invisible images that report when you open this: {}", who.join(", "))))
+        });
+        let load = (images > 0).then(|| {
+            let what = if images == 1 { "1 remote image not loaded.".to_owned() } else { format!("{images} remote images not loaded.") };
+            div().flex().gap(px(8.)).child(what).child(
+                div()
+                    .id("load-images")
+                    .text_color(p.text)
+                    .cursor_pointer()
+                    .hover(|s| s.underline())
+                    .child("Load images")
+                    .tooltip(tooltip("The sender may notice that you opened this (i)"))
+                    .on_click(cx.listener(|this, _, _, cx| this.load_images(cx))),
+            )
+        });
+        div().flex().flex_wrap().gap_x(px(16.)).gap_y(px(4.)).text_size(px(12.)).text_color(p.dim).children(blocked).children(load)
     }
 
     fn attachments(&self, body: &Body, cx: &mut Context<Self>) -> Option<Div> {
@@ -636,6 +702,46 @@ impl Mailbox {
             }))
         })
     }
+}
+
+/// Where the text of a message will be.
+fn waiting_text(message: i64, since: Instant, p: Palette, cx: &App) -> impl IntoElement + use<> {
+    const PARAGRAPHS: [&[f32]; 3] = [&[0.96, 1., 0.92, 0.58], &[0.98, 0.94, 0.36], &[1., 0.93, 0.97, 0.7]];
+    ui::waiting(("waiting", message as usize), since, p, cx, move |d, shade, waited| {
+        let mut n = 0;
+        let paragraphs = PARAGRAPHS.map(|widths| {
+            let lines = widths.iter().map(|w| {
+                n += 1;
+                ui::line(*w, 10., shade(n))
+            });
+            div().flex().flex_col().gap(px(11.)).children(lines.collect::<Vec<_>>())
+        });
+        d.max_w(px(620.)).flex().flex_col().gap(px(28.)).children(paragraphs).when(waited > Duration::from_secs(6), |d| {
+            d.child(div().text_size(px(12.)).text_color(p.dim).child("Still waiting for the server…"))
+        })
+    })
+}
+
+/// Where the messages of a list will be.
+fn waiting_rows(since: Instant, p: Palette, cx: &App) -> impl IntoElement + use<> {
+    const ROWS: [(f32, f32); 9] =
+        [(0.34, 0.72), (0.5, 0.58), (0.28, 0.8), (0.42, 0.66), (0.36, 0.5), (0.46, 0.76), (0.3, 0.62), (0.4, 0.7), (0.33, 0.55)];
+    ui::waiting("waiting-rows", since, p, cx, |d, shade, _| {
+        d.children(ROWS.iter().enumerate().map(|(i, (who, subject))| {
+            div()
+                .h(px(ROW))
+                .pl(px(28.))
+                .pr(px(18.))
+                .flex()
+                .flex_col()
+                .justify_center()
+                .gap(px(9.))
+                // Fading out, since nobody knows how many there will be.
+                .opacity(1. - i as f32 / ROWS.len() as f32)
+                .child(div().flex().justify_between().child(ui::line(*who, 9., shade(i))).child(ui::line(0.1, 7., shade(i))))
+                .child(ui::line(*subject, 8., shade(i + 1)))
+        }))
+    })
 }
 
 /// `text_size` is in percent.

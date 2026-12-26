@@ -333,6 +333,7 @@ impl Render for Compose {
                     .items_center()
                     .gap(px(4.))
                     .cursor_pointer()
+                    .children(self.accounts.iter().find(|a| a.id == self.account).map(|a| ui::dot(p.account(a.color())).mr(px(4.))))
                     .child(self.sender())
                     .child(icon(Icons::chevron_down(), 13., p.dim))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -348,9 +349,13 @@ impl Render for Compose {
                     div()
                         .id(("choice", i))
                         .py(px(4.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
                         .cursor_pointer()
                         .text_color(if current { p.text } else { p.muted })
                         .hover(move |s| s.text_color(p.accent))
+                        .child(ui::dot(p.account(a.color())))
                         .child(SharedString::from(a.email.clone()))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.write_from(id.clone(), cx);

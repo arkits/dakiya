@@ -1,10 +1,14 @@
 //! Small helpers shared by the views.
 
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use chrono::{Datelike, Local, TimeZone};
 use gpui::prelude::*;
-use gpui::{App, Div, ElementId, Entity, FocusHandle, Focusable, FontWeight, SharedString, Stateful, Window, div, px};
+use gpui::{
+    Animation, AnimationElement, AnimationExt, App, Div, ElementId, Entity, FocusHandle, Focusable, FontWeight, Hsla, SharedString,
+    Stateful, Window, div, px, relative,
+};
 use gpuikit::elements::input::input;
 use gpuikit::input::InputState;
 
@@ -122,6 +126,55 @@ pub fn switch(id: impl Into<ElementId>, on: bool, p: Palette) -> Stateful<Div> {
         .rounded_full()
         .cursor_pointer()
         .child(div().w(px(20.)).h(px(18.)).rounded_full().bg(gpui::white()).shadow_sm())
+}
+
+pub fn dot(color: Hsla) -> Div {
+    div().size(px(8.)).flex_none().rounded_full().bg(color)
+}
+
+/// A few words on a tint of their own color.
+pub fn tag(label: impl Into<SharedString>, color: Hsla) -> Div {
+    div()
+        .flex_none()
+        .max_w(px(110.))
+        .h(px(16.))
+        .px(px(6.))
+        .rounded(px(4.))
+        .bg(alpha(color, 0.14))
+        .text_size(px(10.5))
+        .line_height(px(16.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(color)
+        .child(div().truncate().child(label.into()))
+}
+
+/// Color of a line in [`waiting`], by its position.
+pub type Shade = dyn Fn(usize) -> Hsla;
+
+/// Gray lines in place of what is still being fetched, with light running over
+/// them. Shows nothing at first: most waits are too short to be worth a flash.
+pub fn waiting(
+    id: impl Into<ElementId>,
+    since: Instant,
+    p: Palette,
+    cx: &App,
+    build: impl Fn(Div, &Shade, Duration) -> Div + 'static,
+) -> AnimationElement<Div> {
+    let still = cx.reduce_motion();
+    div().with_animation(id, Animation::new(Duration::from_millis(1600)).repeat(), move |d, delta| {
+        let waited = since.elapsed();
+        let shown = if still { 1. } else { ((waited.as_secs_f32() - 0.2) / 0.25).clamp(0., 1.) };
+        let shade = move |line: usize| {
+            let wave = (1. + ((delta - line as f32 * 0.07) * std::f32::consts::TAU).cos()) / 2.;
+            alpha(p.text, shown * (0.05 + 0.06 * wave))
+        };
+        build(d, &shade, waited)
+    })
+}
+
+/// One of those lines. `width` is a part of the whole.
+pub fn line(width: f32, height: f32, color: Hsla) -> Div {
+    div().w(relative(width)).h(px(height)).flex_none().rounded(px(height / 2.)).bg(color)
 }
 
 /// Settings that belong together, in a box.

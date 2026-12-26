@@ -18,7 +18,7 @@ use crate::theme::{PaletteExt, alpha, button, icon};
 use crate::ui::{self, group, segmented, setting, switch};
 use crate::{icons, rt, theme};
 
-const WIDTH: f32 = 620.;
+const WIDTH: f32 = 640.;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pane {
@@ -182,6 +182,12 @@ impl SettingsWindow {
         window.focus(&self.focus, cx);
         match pane {
             Pane::Accounts if self.form.is_none() => self.open_account(self.accounts.first().map(|a| a.id.clone()), window, cx),
+            Pane::Accounts if self.account.is_none() => {
+                // Its options can be chosen with the arrow keys.
+                if let Some((form, _)) = &self.form {
+                    window.focus(&form.focus_handle(cx), cx);
+                }
+            }
             Pane::Storage => self.measure(cx),
             _ => {}
         }
@@ -342,7 +348,9 @@ impl SettingsWindow {
             [
                 setting(
                     "Load images",
-                    Some("Lets senders see that you opened their message. In Junk, images wait until you ask for them."),
+                    Some(
+                        "Known trackers are always blocked. Senders may still notice when other images load. In Junk, images wait until you ask.",
+                    ),
                     images,
                     p,
                 ),
@@ -423,12 +431,13 @@ impl SettingsWindow {
         let rows = self.accounts.iter().enumerate().map(|(i, a)| {
             let (on, id) = (self.account.as_ref() == Some(&a.id), a.id.clone());
             row(i, on)
+                .child(ui::dot(p.account(a.color())))
                 .child(div().min_w_0().truncate().child(SharedString::from(a.email.clone())))
                 .on_click(cx.listener(move |this, _, window, cx| this.open_account(Some(id.clone()), window, cx)))
         });
         let list = div()
             .id("accounts")
-            .w(px(200.))
+            .w(px(212.))
             .flex_none()
             .h_full()
             .p(px(10.))

@@ -8,10 +8,10 @@ mod view;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dakiya_core::html::{WebPage, WebTheme, web_page};
-use dakiya_core::{Account, Body, CATEGORIES, Envelope, Event, Folder, Mail, Role, Settings};
+use dakiya_core::{Account, AccountColor, Body, CATEGORIES, Envelope, Event, Folder, Mail, Role, Settings};
 use gpui::prelude::*;
 use gpui::{
     App, ClipboardItem, Context, Entity, FocusHandle, Focusable, ScrollHandle, ScrollStrategy, SharedString, Subscription, Task,
@@ -75,7 +75,7 @@ fn narrowed<'a>(folders: &'a [Folder], inbox: &'a Folder, tab: Tab) -> Option<&'
 
 enum Reader {
     Empty,
-    Loading,
+    Loading(Instant),
     Failed(SharedString),
     Ready { body: Box<Body>, content: Content },
 }
@@ -112,6 +112,8 @@ pub struct Mailbox {
     view: View,
     tab: Tab,
     list: Vec<Envelope>,
+    /// When the list on screen was asked for.
+    asked: Instant,
     /// Being moved away. Hidden at once, before the server confirms.
     leaving: HashSet<i64>,
     /// Folders with nothing older to fetch, or where fetching failed.
@@ -215,6 +217,7 @@ impl Mailbox {
             tab: PRIMARY,
             folders,
             list: Vec::new(),
+            asked: Instant::now(),
             leaving: HashSet::new(),
             exhausted: HashSet::new(),
             loading_older: HashMap::new(),
@@ -316,6 +319,7 @@ impl Mailbox {
         if self.tab != tab {
             self.tab = tab;
             self.list.clear();
+            self.asked = Instant::now();
             self.deselect();
             self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
             self.reload(cx);
@@ -412,6 +416,7 @@ impl Mailbox {
         if self.view != view {
             self.view = view;
             self.list.clear();
+            self.asked = Instant::now();
             self.deselect();
             self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
             self.reload(cx);
@@ -513,7 +518,7 @@ impl Mailbox {
         let (id, unread, mail, theme) = (e.id, e.unread && self.settings.mark_read, self.mail.clone(), web_theme(cx));
         let images = self.wants_images(&e);
         self.selected = Some(e);
-        self.reader = Reader::Loading;
+        self.reader = Reader::Loading(Instant::now());
         self.reader_scroll.set_offset(Default::default());
         // Replacing the task cancels the previous one.
         self._reading = Some(cx.spawn(async move |this, cx| {
@@ -846,6 +851,9 @@ impl Mailbox {
             })
             .ok();
         });
+        if self.search.is_none() {
+            self.asked = Instant::now();
+        }
         // Keep the old hits until there are new ones, so the list doesn't flash.
         let hits = self.search.take().map(|s| s.hits).unwrap_or_default();
         self.search = Some(Search { query, hits, notes: Vec::new(), running: true, _task: task });
@@ -921,6 +929,23 @@ impl Mailbox {
         if let Err(e) = self.mail.change_settings(|s| s.show_sidebar = !s.show_sidebar) {
             self.say(format!("{e:#}"), cx);
         }
+    }
+
+    /// Hide or show an account's folders.
+    fn toggle_account(&mut self, id: &str, cx: &mut Context<Self>) {
+        let change = |s: &mut Settings| match s.collapsed.iter().position(|c| c == id) {
+            Some(i) => drop(s.collapsed.remove(i)),
+            None => s.collapsed.push(id.to_owned()),
+        };
+        if let Err(e) = self.mail.change_settings(change) {
+            self.say(format!("{e:#}"), cx);
+        }
+    }
+
+    /// The color of an account, or none while there is only one.
+    fn account_color(&self, id: &str) -> Option<AccountColor> {
+        let account = self.accounts.iter().find(|a| a.id == id)?;
+        (self.accounts.len() > 1).then(|| account.color())
     }
 
     /// Settings of one account.

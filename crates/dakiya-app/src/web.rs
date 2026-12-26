@@ -15,13 +15,13 @@ use dakiya_core::html::{WebPage, safe_link};
 use gpui::{App, Bounds, Hsla, Pixels, Window};
 use objc2::rc::Retained;
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSColor, NSEvent, NSMenu, NSView,
 };
 use objc2_foundation::{NSData, NSError, NSPoint, NSRect, NSSize, NSString, NSURLResponse, ns_string};
 use objc2_web_kit::{
-    WKNavigation, WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationType, WKURLSchemeHandler,
+    WKCookiePolicy, WKNavigation, WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationType, WKURLSchemeHandler,
     WKURLSchemeTask, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore,
 };
 
@@ -233,7 +233,13 @@ impl WebPane {
         let view = unsafe {
             let config = WKWebViewConfiguration::new(mtm);
             config.defaultWebpagePreferences().setAllowsContentJavaScript(false);
-            config.setWebsiteDataStore(&WKWebsiteDataStore::nonPersistentDataStore(mtm));
+            let store = WKWebsiteDataStore::nonPersistentDataStore(mtm);
+            // Otherwise the pictures of one message could be linked to those of the next.
+            let cookies = store.httpCookieStore();
+            if cookies.respondsToSelector(sel!(setCookiePolicy:completionHandler:)) {
+                cookies.setCookiePolicy_completionHandler(WKCookiePolicy::Disallow, None);
+            }
+            config.setWebsiteDataStore(&store);
             config.setURLSchemeHandler_forURLScheme(Some(ProtocolObject::from_ref(&*images)), ns_string!("cid"));
             let view = PageView::alloc(mtm).set_ivars(Box::new(clicked) as Box<dyn Fn()>);
             let view: Retained<PageView> = msg_send![super(view), initWithFrame: NSRect::ZERO, configuration: &*config];

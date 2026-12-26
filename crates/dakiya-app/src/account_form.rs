@@ -1,30 +1,41 @@
 //! Adding an account, and changing or removing an existing one.
 
 use dakiya_core::config::OAuthClient;
-use dakiya_core::{Account, Auth, CATEGORIES, Mail, Protocol, Provider, Server};
+use dakiya_core::discover::{self, Servers};
+use dakiya_core::{Account, AccountColor, Auth, CATEGORIES, Mail, Protocol, Provider, Server};
 use gpui::prelude::*;
-use gpui::{Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, SharedString, Subscription, Task, Window, div, px};
+use gpui::{
+    Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyDownEvent, SharedString, Subscription, Task, Window, div, px,
+};
+use gpuikit::DefaultIcons as Icons;
 use gpuikit::elements::input::text_area;
 use gpuikit::input::{InputState, InputStateEvent, SubmitOn};
 
 use crate::menu::{self, Back, NextField, PreviousField};
 use crate::password::{PasswordField, Submitted};
 use crate::rt;
-use crate::theme::{Palette, PaletteExt, alpha, button};
-use crate::ui::{cycle, field, input_box, labelled, segmented, setting, switch};
+use crate::theme::{Palette, PaletteExt, alpha, button, icon};
+use crate::ui::{cycle, dot, field, input_box, labelled, segmented, setting, switch};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Gmail,
     Outlook,
-    /// Migadu, or any other host. Only the servers differ.
     Other,
 }
 
-/// Filled in to begin with.
-const MIGADU_IMAP: &str = "imap.migadu.com:993";
-const MIGADU_POP: &str = "pop.migadu.com:995";
-const MIGADU_SMTP: &str = "smtp.migadu.com:465";
+/// Adding an account asks one thing at a time.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Kind,
+    /// Google sign-in or an app password.
+    Method,
+    /// The OAuth client, if there is none yet.
+    Client,
+    /// Who you are.
+    You,
+    Servers,
+}
 
 impl Kind {
     const ALL: [Kind; 3] = [Kind::Gmail, Kind::Outlook, Kind::Other];
@@ -33,7 +44,15 @@ impl Kind {
         match self {
             Kind::Gmail => "Gmail",
             Kind::Outlook => "Outlook",
-            Kind::Other => "Migadu / other",
+            Kind::Other => "Other",
+        }
+    }
+
+    fn note(self) -> &'static str {
+        match self {
+            Kind::Gmail => "Gmail, or a Google Workspace address",
+            Kind::Outlook => "Outlook.com, Hotmail or Live",
+            Kind::Other => "Your own domain, or any other provider",
         }
     }
 
@@ -60,9 +79,13 @@ pub struct AccountForm {
     /// The first thing people see, in the main window. Otherwise this is part
     /// of the settings.
     welcome: bool,
+    step: Step,
     kind: Kind,
     app_password: bool,
     pop: bool,
+    /// The servers that were filled in for the address.
+    found: Servers,
+    finding: Option<Task<()>>,
     /// Show the OAuth client fields although there is a client already.
     change_client: bool,
     confirm_remove: bool,
@@ -97,7 +120,7 @@ impl AccountForm {
         let mut input = |cx: &mut Context<Self>| {
             let state = cx.new(|cx| InputState::new_singleline(cx).submit_on(SubmitOn::Enter));
             subscriptions.push(cx.subscribe_in(&state, window, |this: &mut Self, _, e: &InputStateEvent, window, cx| match e {
-                InputStateEvent::Submit => this.submit(window, cx),
+                InputStateEvent::Submit => this.proceed(window, cx),
                 InputStateEvent::TextChanged => this.edited(cx),
                 _ => {}
             }));
@@ -105,8 +128,6 @@ impl AccountForm {
         };
         let (email, name, username) = (input(cx), input(cx), input(cx));
         let (incoming, smtp) = (input(cx), input(cx));
-        incoming.update(cx, |s, cx| s.set_content_silent(MIGADU_IMAP, cx));
-        smtp.update(cx, |s, cx| s.set_content_silent(MIGADU_SMTP, cx));
         let (client_id, client_secret) = (input(cx), input(cx));
         let signature = cx.new(InputState::new_multiline);
         subscriptions.push(cx.subscribe(&signature, |this: &mut Self, _, e: &InputStateEvent, cx| {
@@ -119,7 +140,7 @@ impl AccountForm {
             signature.update(cx, |s, cx| s.set_content_silent(a.signature.as_str(), cx));
         }
         let password = cx.new(PasswordField::new);
-        subscriptions.push(cx.subscribe_in(&password, window, |this, _, _: &Submitted, window, cx| this.submit(window, cx)));
+        subscriptions.push(cx.subscribe_in(&password, window, |this, _, _: &Submitted, window, cx| this.proceed(window, cx)));
 
         let kind = match existing.as_ref().map(|a| a.provider) {
             None | Some(Provider::Gmail) => Kind::Gmail,
@@ -131,8 +152,11 @@ impl AccountForm {
             app_password: existing.as_ref().is_some_and(|a| a.auth == Auth::Password),
             mail,
             existing,
+            step: Step::Kind,
             kind,
             pop: false,
+            found: discover::usual(""),
+            finding: None,
             change_client: false,
             confirm_remove: false,
             email,
@@ -150,8 +174,7 @@ impl AccountForm {
             signed_in: false,
             _subscriptions: subscriptions,
         };
-        let first = this.fields(cx).into_iter().next().filter(|_| this.existing.is_none()).unwrap_or_else(|| this.focus.clone());
-        window.focus(&first, cx);
+        window.focus(&this.focus, cx);
         this
     }
 
@@ -186,25 +209,168 @@ impl AccountForm {
 
     /// Visible fields, in order.
     fn fields(&self, cx: &gpui::App) -> Vec<FocusHandle> {
-        let mut v = Vec::new();
-        if self.existing.is_none() {
-            v.extend([self.email.focus_handle(cx), self.name.focus_handle(cx)]);
-        } else {
-            v.extend([self.name.focus_handle(cx), self.signature.focus_handle(cx)]);
+        let password = (!self.oauth()).then(|| self.password.focus_handle(cx));
+        let client = || {
+            let secret = (self.kind == Kind::Gmail).then(|| self.client_secret.focus_handle(cx));
+            [self.client_id.focus_handle(cx)].into_iter().chain(secret)
+        };
+        if self.existing.is_some() {
+            let mut v = vec![self.name.focus_handle(cx), self.signature.focus_handle(cx)];
+            if self.needs_client() {
+                v.extend(client());
+            }
+            v.extend(password);
+            return v;
+        }
+        match self.step {
+            Step::Kind | Step::Method => Vec::new(),
+            Step::Client => client().collect(),
+            Step::You => [self.email.focus_handle(cx), self.name.focus_handle(cx)].into_iter().chain(password).collect(),
+            Step::Servers => vec![self.incoming.focus_handle(cx), self.smtp.focus_handle(cx), self.username.focus_handle(cx)],
+        }
+    }
+
+    // Steps ------------------------------------------------------------------
+
+    /// All steps for the choices made so far.
+    fn steps(&self) -> Vec<Step> {
+        let mut v = vec![Step::Kind];
+        if self.kind == Kind::Gmail {
+            v.push(Step::Method);
         }
         if self.needs_client() {
-            v.push(self.client_id.focus_handle(cx));
-            if self.kind == Kind::Gmail {
-                v.push(self.client_secret.focus_handle(cx));
-            }
+            v.push(Step::Client);
         }
-        if !self.oauth() {
-            v.push(self.password.focus_handle(cx));
-        }
-        if self.existing.is_none() && self.kind == Kind::Other {
-            v.extend([self.incoming.focus_handle(cx), self.smtp.focus_handle(cx), self.username.focus_handle(cx)]);
+        v.push(Step::You);
+        if self.kind == Kind::Other {
+            v.push(Step::Servers);
         }
         v
+    }
+
+    fn go(&mut self, step: Step, window: &mut Window, cx: &mut Context<Self>) {
+        self.step = step;
+        self.error = None;
+        let first = self.fields(cx).into_iter().next().unwrap_or_else(|| self.focus.clone());
+        window.focus(&first, cx);
+        cx.notify();
+    }
+
+    /// On to the next step, or sign in after the last one.
+    fn proceed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.existing.is_some() {
+            return self.submit(window, cx);
+        }
+        if self.running.is_some() {
+            return;
+        }
+        if let Err(e) = self.check_step(cx) {
+            self.error = Some(format!("{e:#}").into());
+            return cx.notify();
+        }
+        let steps = self.steps();
+        let next = steps.iter().position(|s| *s == self.step).and_then(|i| steps.get(i + 1));
+        match next {
+            Some(Step::Servers) => {
+                self.find_servers(cx);
+                self.go(Step::Servers, window, cx);
+            }
+            Some(next) => self.go(*next, window, cx),
+            None => self.submit(window, cx),
+        }
+    }
+
+    /// Whether what this step asks for is there.
+    fn check_step(&self, cx: &gpui::App) -> anyhow::Result<()> {
+        match self.step {
+            Step::Client => {
+                anyhow::ensure!(!Self::text(&self.client_id, cx).is_empty(), "Enter the client ID.");
+                let secret = self.kind != Kind::Gmail || !Self::text(&self.client_secret, cx).is_empty();
+                anyhow::ensure!(secret, "Enter the client secret.");
+            }
+            Step::You => {
+                let email = Self::text(&self.email, cx);
+                let sane = email.split_once('@').is_some_and(|(name, domain)| !name.is_empty() && !domain.is_empty());
+                anyhow::ensure!(sane, "Enter your email address.");
+                anyhow::ensure!(self.oauth() || !self.password.read(cx).value().is_empty(), "Enter your password.");
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // While signing in, this only stops that.
+        if self.existing.is_some() || self.running.is_some() {
+            return self.cancel(cx);
+        }
+        let steps = self.steps();
+        // Without changing the client after all.
+        let changing = self.step == Step::Client && std::mem::take(&mut self.change_client);
+        match steps.iter().position(|s| *s == self.step) {
+            Some(_) if changing => self.go(Step::You, window, cx),
+            Some(i) if i > 0 => self.go(steps[i - 1], window, cx),
+            _ => self.cancel(cx),
+        }
+    }
+
+    /// Choose the `i`-th option of the current step.
+    fn pick(&mut self, i: usize, cx: &mut Context<Self>) {
+        match self.step {
+            Step::Kind => self.kind = Kind::ALL[i],
+            _ => self.app_password = i == 1,
+        }
+        self.change_client = false;
+        let hint = if self.kind == Kind::Gmail { "16 letters" } else { "Password" };
+        self.password.update(cx, |p, _| p.set_placeholder(hint));
+        cx.notify();
+    }
+
+    /// The options of the current step: how many, and which one is chosen.
+    fn choice(&self) -> Option<(usize, usize)> {
+        match self.step {
+            _ if self.existing.is_some() => None,
+            Step::Kind => Some((Kind::ALL.len(), Kind::ALL.iter().position(|k| *k == self.kind).unwrap_or(0))),
+            Step::Method => Some((2, self.app_password as usize)),
+            _ => None,
+        }
+    }
+
+    fn key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((count, at)) = self.choice() else { return };
+        match key {
+            "down" => self.pick((at + 1) % count, cx),
+            "up" => self.pick((at + count - 1) % count, cx),
+            "enter" => self.proceed(window, cx),
+            _ => {}
+        }
+    }
+
+    /// Fill in the servers that belong to the address, unless others were typed in.
+    fn find_servers(&mut self, cx: &mut Context<Self>) {
+        let email = Self::text(&self.email, cx);
+        self.fill_in(discover::usual(&email), cx);
+        self.finding = Some(cx.spawn(async move |this, cx| {
+            let found = rt::blocking(move || discover::find(&email)).await;
+            this.update(cx, |this, cx| {
+                this.finding = None;
+                this.fill_in(found, cx);
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    fn fill_in(&mut self, found: Servers, cx: &mut Context<Self>) {
+        let old = std::mem::replace(&mut self.found, found);
+        let new = &self.found;
+        let (from, to) = if self.pop { (old.pop, &new.pop) } else { (old.imap, &new.imap) };
+        for (field, from, to) in [(&self.incoming, from, to), (&self.smtp, old.smtp, &new.smtp)] {
+            let typed = Self::text(field, cx);
+            if typed.is_empty() || typed == from {
+                field.update(cx, |s, cx| s.set_content_silent(to.as_str(), cx));
+            }
+        }
     }
 
     fn text(state: &Entity<InputState>, cx: &gpui::App) -> String {
@@ -302,7 +468,7 @@ impl AccountForm {
 
     fn cancel(&mut self, cx: &mut Context<Self>) {
         // While signing in, the first press only stops that.
-        if self.running.take().is_none() && !self.welcome {
+        if self.running.take().is_none() && (!self.welcome || self.existing.is_some()) {
             cx.emit(FormEvent::Cancelled);
         }
         cx.notify();
@@ -364,21 +530,9 @@ impl AccountForm {
     fn choose_protocol(&mut self, pop: bool, cx: &mut Context<Self>) {
         self.pop = pop;
         // Keep up with the choice, unless another host was typed in.
-        let (from, to) = if pop { (MIGADU_IMAP, MIGADU_POP) } else { (MIGADU_POP, MIGADU_IMAP) };
-        if Self::text(&self.incoming, cx) == from {
-            self.incoming.update(cx, |s, cx| s.set_content_silent(to, cx));
-        }
-        cx.notify();
-    }
-
-    fn choose(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
-        self.kind = kind;
-        self.error = None;
-        self.change_client = false;
-        let hint = if kind == Kind::Gmail { "16-letter app password" } else { "Password" };
-        self.password.update(cx, |p, _| p.set_placeholder(hint));
-        if let Some(f) = self.fields(cx).into_iter().next() {
-            window.focus(&f, cx);
+        let (from, to) = if pop { (&self.found.imap, &self.found.pop) } else { (&self.found.pop, &self.found.imap) };
+        if Self::text(&self.incoming, cx) == *from {
+            self.incoming.update(cx, |s, cx| s.set_content_silent(to.as_str(), cx));
         }
         cx.notify();
     }
@@ -417,7 +571,7 @@ impl AccountForm {
                 p,
             ))
             .when(several.len() > 1, |d| {
-                d.child(setting(
+                d.child(setting("Color", None, self.colors(account, p, cx), p)).child(setting(
                     "Write new messages from this account",
                     None,
                     // One account always has this, so it is given to another, not taken away.
@@ -432,6 +586,33 @@ impl AccountForm {
                     p,
                 ))
             })
+    }
+
+    /// What marks this account's mail among that of others.
+    fn colors(&self, account: &Account, p: Palette, cx: &mut Context<Self>) -> gpui::Div {
+        let swatches = AccountColor::ALL.into_iter().enumerate().map(|(i, color)| {
+            let (on, shown) = (account.color() == color, p.account(color));
+            div()
+                .id(("color", i))
+                .size(px(20.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .border_2()
+                .border_color(if on { shown } else { gpui::transparent_black() })
+                .cursor_pointer()
+                .child(dot(shown).size(px(12.)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let Some(account) = &mut this.existing else { return };
+                    match this.mail.set_color(&account.id, color) {
+                        Ok(()) => account.color = Some(color),
+                        Err(e) => this.error = Some(format!("{e:#}").into()),
+                    }
+                    cx.notify();
+                }))
+        });
+        div().flex().gap(px(4.)).children(swatches.collect::<Vec<_>>())
     }
 
     fn link(&self, id: &'static str, label: &'static str, url: &'static str, p: Palette) -> impl IntoElement + use<> {
@@ -480,177 +661,275 @@ impl AccountForm {
     }
 }
 
-impl Render for AccountForm {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = cx.palette();
-        let adding = self.existing.is_none();
-        let busy = self.running.is_some();
-        let oauth = self.oauth();
-        let title: SharedString = match &self.existing {
-            Some(a) => a.email.clone().into(),
-            None if self.welcome => "Set up your mail".into(),
-            None => "Add account".into(),
-        };
-        let action = match (oauth, self.kind) {
-            (true, Kind::Gmail) => "Sign in with Google",
-            (true, _) => "Sign in with Microsoft",
-            _ if adding => "Add account",
-            _ => "Sign in",
-        };
-        // Nothing to call attention to when all is well.
-        let prominent = adding || self.needs_client();
-
-        let kinds = adding.then(|| {
-            let options = Kind::ALL.iter().map(|k| (k.label(), *k == self.kind)).collect();
-            self.segments("kind", options, p, cx, |this, i, window, cx| this.choose(Kind::ALL[i], window, cx))
-        });
-        let sign_in_with = (adding && self.kind == Kind::Gmail).then(|| {
-            let options = vec![("Google sign-in", !self.app_password), ("App password", self.app_password)];
-            let s = self.segments("auth", options, p, cx, |this, i, window, cx| {
-                this.app_password = i == 1;
-                this.choose(Kind::Gmail, window, cx);
-            });
-            labelled("Sign in with", s, p)
-        });
-        let protocol = (adding && self.kind == Kind::Other).then(|| {
-            let options = vec![("IMAP", !self.pop), ("POP", self.pop)];
-            let s = self.segments("protocol", options, p, cx, |this, i, _, cx| this.choose_protocol(i == 1, cx));
-            labelled("Protocol", s, p).when(self.pop, |d| {
-                d.child(div().text_size(px(12.)).line_height(px(17.)).text_color(p.muted).child(
-                    "POP only reads the inbox: no other folders, and search covers only what is on this Mac. Mail stays on the server.",
-                ))
-            })
-        });
-        let client = self.needs_client().then(|| self.client_fields(p, window, cx));
-
-        let tabs = self.existing.clone().filter(Account::is_gmail).map(|a| self.tab_choice(&a, p, cx));
-
-        let identity = self.existing.clone().map(|a| self.identity(&a, p, window, cx));
-
-        let content = div()
-            .p(px(if self.welcome { 24. } else { 20. }))
+impl AccountForm {
+    /// One of the options of a step. Choosing it goes on to the next.
+    fn option(
+        &self,
+        i: usize,
+        mark: impl IntoElement,
+        title: &'static str,
+        note: &'static str,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let on = self.choice().is_some_and(|(_, at)| at == i);
+        div()
+            .id(("option", i))
+            .p(px(12.))
             .flex()
-            .flex_col()
-            .gap(px(15.))
-            .child(div().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).truncate().child(title))
-            .children(kinds)
-            .children(identity)
-            .children(tabs)
-            .when(adding, |d| {
+            .items_center()
+            .gap(px(12.))
+            .rounded(px(9.))
+            .border_1()
+            .border_color(if on { alpha(p.accent, 0.7) } else { p.line })
+            .bg(p.raised)
+            .cursor_pointer()
+            .hover(move |s| s.bg(p.hover))
+            .child(div().size(px(32.)).flex_none().flex().items_center().justify_center().rounded(px(8.)).bg(p.hover).child(mark))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(div().font_weight(FontWeight::MEDIUM).child(title))
+                    .child(div().text_size(px(12.)).line_height(px(17.)).text_color(p.muted).child(note)),
+            )
+            .child(icon(Icons::chevron_right(), 14., p.dim))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.pick(i, cx);
+                this.proceed(window, cx);
+            }))
+    }
+
+    fn password_field(&self, p: Palette) -> gpui::Div {
+        let gmail = self.kind == Kind::Gmail;
+        labelled(if gmail { "App password" } else { "Password" }, self.password.clone(), p).when(gmail, |d| {
+            let link = self.link("app-passwords", "Create an app password", "https://myaccount.google.com/apppasswords", p);
+            d.child(div().flex().text_size(px(12.5)).child(link))
+        })
+    }
+
+    /// What went wrong, or what is going on.
+    fn status(&self, p: Palette) -> Option<gpui::Div> {
+        let quiet = |text: &'static str| div().text_size(px(12.5)).text_color(p.muted).child(text);
+        if let Some(e) = self.error.clone() {
+            let box_ = div().px(px(10.)).py(px(8.)).rounded(px(6.)).bg(alpha(p.accent, 0.1));
+            return Some(box_.text_size(px(12.5)).line_height(px(18.)).child(e));
+        }
+        match (&self.running, self.oauth()) {
+            (Some(_), true) => Some(quiet("Finish signing in in your browser…")),
+            (Some(_), false) => Some(quiet("Connecting…")),
+            _ if self.signed_in => Some(quiet("Signed in.")),
+            _ => None,
+        }
+    }
+
+    fn change_client_link(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        div()
+            .id("change-client")
+            .text_size(px(12.5))
+            .text_color(p.muted)
+            .cursor_pointer()
+            .hover(|s| s.underline())
+            .child("Change client ID")
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.change_client = true;
+                if this.existing.is_none() {
+                    this.go(Step::Client, window, cx);
+                }
+                cx.notify();
+            }))
+    }
+
+    /// Adding an account, one step at a time.
+    fn wizard(&self, p: Palette, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
+        let busy = self.running.is_some();
+        let (title, note): (&str, &str) = match self.step {
+            Step::Kind if self.welcome => ("Welcome to dakiya", "Where is your mail?"),
+            Step::Kind => ("Add an account", "Where is your mail?"),
+            Step::Method => ("How do you want to sign in?", "Both give dakiya the same access to your mail."),
+            Step::Client if self.kind == Kind::Gmail => ("Connect to Google", "You only do this once."),
+            Step::Client => ("Connect to Microsoft", "You only do this once."),
+            Step::You if self.oauth() => ("Your account", "You sign in on the next page, in your browser."),
+            Step::You => ("Your account", "Your password is kept in the macOS Keychain."),
+            Step::Servers => ("Mail servers", "These are the usual ones for your address. Check them with your provider."),
+        };
+        let content = match self.step {
+            Step::Kind => {
+                let letter = |l: &'static str| div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(l).into_any_element();
+                let marks = [letter("G"), letter("O"), icon(Icons::globe(), 16., p.text).into_any_element()];
+                let options = Kind::ALL.into_iter().zip(marks).enumerate();
+                let options: Vec<_> = options.map(|(i, (k, mark))| self.option(i, mark, k.label(), k.note(), p, cx)).collect();
+                div().flex().flex_col().gap(px(8.)).children(options)
+            }
+            Step::Method => div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(self.option(
+                    0,
+                    icon(Icons::globe(), 16., p.text),
+                    "Google sign-in",
+                    "In your browser. Needs a free client ID from Google.",
+                    p,
+                    cx,
+                ))
+                .child(self.option(
+                    1,
+                    icon(Icons::lock_closed(), 16., p.text),
+                    "App password",
+                    "Quicker to set up. Needs 2-Step Verification.",
+                    p,
+                    cx,
+                )),
+            Step::Client => div().child(self.client_fields(p, window, cx)),
+            Step::You => {
                 let hint = match self.kind {
                     Kind::Gmail => "you@gmail.com",
                     Kind::Outlook => "you@outlook.com",
-                    _ => "you@example.com",
+                    Kind::Other => "you@example.com",
                 };
-                d.child(field("Email", &self.email, hint, window, cx)).child(field(
-                    "Your name",
-                    &self.name,
-                    "Shown to people you write to",
-                    window,
-                    cx,
-                ))
-            })
-            .children(sign_in_with)
-            .children(client)
-            .when(!oauth, |d| {
-                d.child(labelled(if self.kind == Kind::Gmail { "App password" } else { "Password" }, self.password.clone(), p)).when(
-                    self.kind == Kind::Gmail,
-                    |d| {
-                        d.child(div().flex().text_size(px(12.5)).child(self.link(
-                            "app-passwords",
-                            "Create an app password",
-                            "https://myaccount.google.com/apppasswords",
-                            p,
-                        )))
-                    },
-                )
-            })
-            .children(protocol)
-            .when(adding && self.kind == Kind::Other, |d| {
-                let hint = if self.pop { "pop.example.com:995" } else { "imap.example.com:993" };
-                d.child(
-                    div()
-                        .flex()
-                        .gap(px(10.))
-                        .child(field("Incoming server", &self.incoming, hint, window, cx).flex_1().min_w_0())
-                        .child(field("SMTP server", &self.smtp, "smtp.example.com:465", window, cx).flex_1().min_w_0()),
-                )
-                .when(Self::text(&self.smtp, cx) == MIGADU_SMTP, |d| {
-                    d.child(
-                        div()
-                            .mt(px(-7.))
-                            .text_size(px(12.))
-                            .text_color(p.muted)
-                            .child("These are Migadu's servers. Change them for another host."),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(15.))
+                    .child(field("Email", &self.email, hint, window, cx))
+                    .child(field("Your name", &self.name, "Shown to people you write to", window, cx))
+                    .when(!self.oauth(), |d| d.child(self.password_field(p)))
+            }
+            Step::Servers => {
+                let options = vec![("IMAP", !self.pop), ("POP", self.pop)];
+                let protocol = self.segments("protocol", options, p, cx, |this, i, _, cx| this.choose_protocol(i == 1, cx));
+                let pop =
+                    "POP only reads the inbox: no other folders, and search covers only what is on this Mac. Mail stays on the server.";
+                let incoming = if self.pop { "pop.example.com:995" } else { "imap.example.com:993" };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(15.))
+                    .child(
+                        labelled("Protocol", protocol, p)
+                            .when(self.pop, |d| d.child(div().text_size(px(12.)).line_height(px(17.)).text_color(p.muted).child(pop))),
                     )
-                })
-                .child(field("User name", &self.username, "Same as the email address", window, cx))
+                    .child(field("Incoming server", &self.incoming, incoming, window, cx))
+                    .child(field("Outgoing server", &self.smtp, "smtp.example.com:465", window, cx))
+                    .child(field("User name", &self.username, "Same as the email address", window, cx))
+            }
+        };
+        let action = match (self.steps().last() == Some(&self.step), self.kind) {
+            (false, _) => "Continue",
+            (_, Kind::Gmail) if self.oauth() => "Sign in with Google",
+            (_, Kind::Outlook) => "Sign in with Microsoft",
+            _ => "Add account",
+        };
+        let first = self.step == Step::Kind;
+        // There is nothing to go back to before the first account.
+        let nowhere = first && (self.welcome || self.mail.accounts().is_empty());
+        let change = self.step == Step::You && self.oauth() && !busy && !self.needs_client();
+        let buttons = div()
+            .pt(px(3.))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .when(!first || busy, |d| {
+                let label = if busy { "Cancel" } else { "Back" };
+                d.child(button("back", label, false, p).on_click(cx.listener(|this, _, window, cx| this.back(window, cx))))
             })
-            .children(self.error.clone().map(|e| {
-                div().px(px(10.)).py(px(8.)).rounded(px(6.)).bg(alpha(p.accent, 0.1)).text_size(px(12.5)).line_height(px(18.)).child(e)
-            }))
-            .when(self.signed_in, |d| d.child(div().text_size(px(12.5)).text_color(p.muted).child("Signed in.")))
-            .when(busy, |d| {
-                d.child(div().text_size(px(12.5)).text_color(p.muted).child(if oauth {
-                    "Finish signing in in your browser…"
-                } else {
-                    "Connecting…"
-                }))
+            .when(change, |d| d.child(self.change_client_link(p, cx)))
+            .child(div().flex_1())
+            .when(first && !nowhere, |d| {
+                d.child(button("cancel", "Cancel", false, p).on_click(cx.listener(|this, _, _, cx| this.cancel(cx))))
             })
+            // Choosing an option goes on by itself.
+            .when(self.choice().is_none(), |d| {
+                d.child(
+                    button("submit", action, true, p)
+                        .when(busy, |d| d.opacity(0.5))
+                        .on_click(cx.listener(|this, _, window, cx| this.proceed(window, cx))),
+                )
+            });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(18.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(div().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).child(title.to_owned()))
+                    .child(div().text_size(px(12.5)).line_height(px(18.)).text_color(p.muted).child(note.to_owned())),
+            )
+            .child(content)
+            .children(self.status(p))
+            .when(!nowhere, |d| d.child(buttons))
+    }
+
+    /// Changing an account that is there already.
+    fn editor(&self, account: &Account, p: Palette, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
+        let busy = self.running.is_some();
+        let oauth = self.oauth();
+        let action = match self.kind {
+            Kind::Gmail if oauth => "Sign in with Google",
+            Kind::Outlook => "Sign in with Microsoft",
+            _ => "Sign in",
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(15.))
+            .child(div().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).truncate().child(SharedString::from(account.email.clone())))
+            .child(self.identity(account, p, window, cx))
+            .when(account.is_gmail(), |d| d.child(self.tab_choice(account, p, cx)))
+            .when(self.needs_client(), |d| d.child(self.client_fields(p, window, cx)))
+            .when(!oauth, |d| d.child(self.password_field(p)))
+            .children(self.status(p))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .when(!adding && !busy, |d| {
+                    .when(!busy, |d| {
                         let label = if self.confirm_remove { "Really remove?" } else { "Remove account" };
                         d.child(button("remove", label, false, p).on_click(cx.listener(|this, _, _, cx| this.remove(cx))))
                     })
-                    .when(oauth && !busy && !self.needs_client(), |d| {
-                        d.child(
-                            div()
-                                .id("change-client")
-                                .text_size(px(12.5))
-                                .text_color(p.muted)
-                                .cursor_pointer()
-                                .hover(|s| s.underline())
-                                .child("Change client ID")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.change_client = true;
-                                    cx.notify();
-                                })),
-                        )
-                    })
+                    .when(oauth && !busy && !self.needs_client(), |d| d.child(self.change_client_link(p, cx)))
                     .child(div().flex_1())
-                    .when(busy || (adding && !self.welcome), |d| {
-                        d.child(button("cancel", "Cancel", false, p).on_click(cx.listener(|this, _, _, cx| this.cancel(cx))))
-                    })
+                    .when(busy, |d| d.child(button("cancel", "Cancel", false, p).on_click(cx.listener(|this, _, _, cx| this.cancel(cx)))))
                     .child(
-                        button("submit", action, prominent, p)
+                        // Nothing to call attention to when all is well.
+                        button("submit", action, self.needs_client(), p)
                             .when(busy, |d| d.opacity(0.5))
                             .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
                     ),
             )
-            .when(!adding && self.confirm_remove, |d| {
-                d.child(
-                    div()
-                        .text_size(px(12.))
-                        .line_height(px(17.))
-                        .text_color(p.muted)
-                        .child("This removes the account and its cached mail from this Mac. Nothing on the server changes."),
-                )
-            });
+            .when(self.confirm_remove, |d| {
+                let note = "This removes the account and its cached mail from this Mac. Nothing on the server changes.";
+                d.child(div().text_size(px(12.)).line_height(px(17.)).text_color(p.muted).child(note))
+            })
+    }
+}
 
+impl Render for AccountForm {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = cx.palette();
+        let content = match self.existing.clone() {
+            Some(account) => self.editor(&account, p, window, cx),
+            None => self.wizard(p, window, cx),
+        };
         div()
             .id("account-form")
             .key_context(menu::DIALOG)
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &NextField, window, cx| cycle(&this.fields(cx), false, window, cx)))
             .on_action(cx.listener(|this, _: &PreviousField, window, cx| cycle(&this.fields(cx), true, window, cx)))
-            .on_action(cx.listener(|this, _: &Back, _, cx| this.cancel(cx)))
+            .on_action(cx.listener(|this, _: &Back, window, cx| this.back(window, cx)))
+            .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| this.key(&e.keystroke.key, window, cx)))
             .overflow_y_scroll()
             .when(!self.welcome, |d| d.size_full())
             .when(self.welcome, |d| d.w(px(420.)).max_h_full().rounded(px(12.)).bg(p.page).border_1().border_color(p.line))
-            .child(content)
+            .child(content.p(px(if self.welcome { 24. } else { 20. })))
     }
 }

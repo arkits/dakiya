@@ -31,6 +31,9 @@ pub struct Settings {
     /// Name of the app's icon. Unset means the usual one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    /// Accounts whose folders are hidden in the sidebar.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub collapsed: Vec<String>,
     /// Account that new messages are from. Unset means the first one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_account: Option<String>,
@@ -48,6 +51,7 @@ impl Default for Settings {
             dock_badge: true,
             show_sidebar: true,
             icon: None,
+            collapsed: Vec::new(),
             default_account: None,
             attachments: None,
         }
@@ -161,6 +165,25 @@ pub enum Protocol {
     Pop,
 }
 
+/// Tells accounts apart where their mail is mixed. No red, which means unread.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AccountColor {
+    #[default]
+    Blue,
+    Green,
+    Purple,
+    Orange,
+    Teal,
+    Pink,
+    Gray,
+}
+
+impl AccountColor {
+    /// In the order they are given out.
+    pub const ALL: [Self; 7] = [Self::Blue, Self::Green, Self::Purple, Self::Orange, Self::Teal, Self::Pink, Self::Gray];
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Account {
     /// Short handle, also the key for its secrets and cached mail.
@@ -171,6 +194,9 @@ pub struct Account {
     /// Put below new messages, replies and forwards.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub signature: String,
+    /// Always set once the account is part of a [`Config`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<AccountColor>,
     pub provider: Provider,
     pub auth: Auth,
     /// Login name, when it isn't the email address.
@@ -193,6 +219,7 @@ impl Account {
             email: email.into(),
             name: name.into(),
             signature: String::new(),
+            color: None,
             provider,
             auth,
             username: None,
@@ -230,6 +257,10 @@ impl Account {
         let id = labels.iter().rev().nth(1).unwrap_or(&"");
         let id: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
         if id.is_empty() { "mail".into() } else { id }
+    }
+
+    pub fn color(&self) -> AccountColor {
+        self.color.unwrap_or_default()
     }
 
     pub fn login(&self) -> &str {
@@ -281,10 +312,11 @@ impl Config {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
-        let cfg: Self = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        let mut cfg: Self = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
         for a in &cfg.accounts {
             a.validate().with_context(|| format!("account {:?} in {}", a.id, path.display()))?;
         }
+        cfg.color_accounts();
         Ok(cfg)
     }
 
@@ -307,7 +339,18 @@ impl Config {
             bail!("account {:?} already exists", account.id);
         }
         self.accounts.push(account);
+        self.color_accounts();
         Ok(())
+    }
+
+    /// Give accounts without a color one that no other has, if there is any left.
+    fn color_accounts(&mut self) {
+        for i in 0..self.accounts.len() {
+            if self.accounts[i].color.is_none() {
+                let free = AccountColor::ALL.into_iter().find(|c| !self.accounts.iter().any(|a| a.color == Some(*c)));
+                self.accounts[i].color = free.or(Some(AccountColor::ALL[i % AccountColor::ALL.len()]));
+            }
+        }
     }
 }
 
@@ -328,6 +371,19 @@ mod tests {
         assert_eq!(back.account("m").unwrap().incoming.host, "pop.migadu.com");
         assert!(back.account("o").unwrap().smtp.is_none());
         assert!(c.add(Account::outlook("o", "b@outlook.com", "")).is_err());
+    }
+
+    #[test]
+    fn accounts_get_different_colors() {
+        let mut c = Config::default();
+        c.add(Account { color: Some(AccountColor::Green), ..Account::outlook("o", "a@outlook.com", "") }).unwrap();
+        for n in 0..8 {
+            c.add(Account::outlook(&format!("o{n}"), "a@outlook.com", "")).unwrap();
+        }
+        let colors: Vec<_> = c.accounts.iter().map(Account::color).collect();
+        use AccountColor::*;
+        assert_eq!(colors[..7], [Green, Blue, Purple, Orange, Teal, Pink, Gray]);
+        assert!(c.accounts.iter().all(|a| a.color.is_some()));
     }
 
     #[test]

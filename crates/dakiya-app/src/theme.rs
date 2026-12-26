@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use dakiya_core::AccountColor;
 use gpui::prelude::*;
 use gpui::{App, Div, ElementId, FontWeight, Global, Hsla, SharedString, Stateful, Svg, WindowAppearance, div, px, rgb, rgba};
 use gpuikit::elements::tooltip::tooltip;
@@ -61,6 +62,22 @@ fn dark() -> Palette {
         accent_hover: rgb(0xf05c4f).into(),
         on_accent: rgb(0xffffff).into(),
         star: rgb(0xe6ae34).into(),
+    }
+}
+
+impl Palette {
+    /// For text and dots; as a background it should be faint.
+    pub fn account(&self, color: AccountColor) -> Hsla {
+        let (light, dark) = match color {
+            AccountColor::Blue => (0x1f62c4, 0x82b6ff),
+            AccountColor::Green => (0x23783c, 0x78d190),
+            AccountColor::Purple => (0x7a42c2, 0xc6a0ff),
+            AccountColor::Orange => (0xa5560b, 0xffb469),
+            AccountColor::Teal => (0x0c727c, 0x62d0d8),
+            AccountColor::Pink => (0xb2307a, 0xff97c9),
+            AccountColor::Gray => (0x62605c, 0xb4b2ae),
+        };
+        rgb(if self.page.l < 0.5 { dark } else { light }).into()
     }
 }
 
