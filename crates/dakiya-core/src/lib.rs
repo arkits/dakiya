@@ -20,4 +20,4 @@ pub use config::{Account, Auth, Config, Protocol, Provider, Security, Server, St
 pub use mail::{Event, Mail, SearchResult};
 pub use mime::{AttachmentInfo, Body};
 pub use send::Draft;
-pub use store::{Envelope, Folder, Role, StorageStats};
+pub use store::{CATEGORIES, Envelope, Folder, Role, StorageStats};

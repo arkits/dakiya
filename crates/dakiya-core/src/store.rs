@@ -32,11 +32,28 @@ pub enum Role {
     Junk,
     Trash,
     Other,
+    /// One of Gmail's inbox tabs. See [`CATEGORIES`].
+    Category,
 }
 
+/// Gmail's inbox tabs. They aren't folders on the server: each is a search of
+/// the inbox, cached like a folder of its own.
+pub const CATEGORIES: [&str; 5] = ["Primary", "Promotions", "Social", "Updates", "Forums"];
+
 impl Role {
-    const ALL: [Role; 9] =
-        [Role::Inbox, Role::Flagged, Role::Drafts, Role::Sent, Role::Archive, Role::All, Role::Junk, Role::Trash, Role::Other];
+    /// In the order of their numbers in the database.
+    const ALL: [Role; 10] = [
+        Role::Inbox,
+        Role::Flagged,
+        Role::Drafts,
+        Role::Sent,
+        Role::Archive,
+        Role::All,
+        Role::Junk,
+        Role::Trash,
+        Role::Other,
+        Role::Category,
+    ];
 
     fn from_i64(n: i64) -> Self {
         Self::ALL.get(n as usize).copied().unwrap_or(Role::Other)
@@ -61,6 +78,35 @@ pub struct Folder {
     pub uid_next: u32,
     #[serde(skip)]
     pub modseq: u64,
+}
+
+impl Folder {
+    /// A row for each of Gmail's inbox tabs, as [`Store::set_folders`] takes them.
+    pub fn categories(inbox: &str) -> impl Iterator<Item = (String, String, Role)> {
+        // A tab can't occur in the name of a real folder.
+        CATEGORIES.iter().map(move |name| (format!("{inbox}\t{name}"), name.to_string(), Role::Category))
+    }
+
+    /// The folder on the server that holds these messages.
+    pub fn mailbox(&self) -> &str {
+        self.path.split('\t').next().unwrap_or(&self.path)
+    }
+
+    /// For a category, the search that finds its messages in the inbox.
+    pub fn filter(&self) -> Option<String> {
+        if self.role != Role::Category {
+            return None;
+        }
+        let term = |name: &str| format!("category:{}", name.to_lowercase());
+        let raw = match CATEGORIES.split_first() {
+            // By exclusion, so that every message is in at least one tab.
+            Some((primary, others)) if self.name == *primary => {
+                others.iter().map(|n| format!("-{}", term(n))).collect::<Vec<_>>().join(" ")
+            }
+            _ => term(&self.name),
+        };
+        Some(format!("X-GM-RAW \"{raw}\""))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -479,11 +525,15 @@ impl Store {
             "{ENVELOPE} {join} WHERE (?1 IS NULL OR 1) AND (?2 IS NULL OR f.account = ?2) AND (?3 IS NULL OR f.id = ?3)
              AND m.date >= ?4 AND m.date < ?5
              AND (?6 IS NULL OR (m.flags & 1 = 0) = ?6) AND (?7 IS NULL OR (m.flags & 2 != 0) = ?7)
-             AND (NOT ?8 OR m.has_attachments) ORDER BY m.date DESC LIMIT ?9"
+             AND (NOT ?8 OR m.has_attachments) ORDER BY m.date DESC, f.role LIMIT ?9"
         );
         let mut st = c.prepare_cached(&sql)?;
         let rows = st.query_map(params![fts, account, folder, after, before, q.unread, q.flagged, q.attachment, limit], envelope)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let mut hits = rows.collect::<rusqlite::Result<Vec<Envelope>>>()?;
+        // Gmail shows one message in several places.
+        let mut seen = std::collections::HashSet::new();
+        hits.retain(|e| e.gm_msgid.is_none_or(|id| seen.insert((e.account.clone(), id))));
+        Ok(hits)
     }
 
     // Bodies -----------------------------------------------------------------

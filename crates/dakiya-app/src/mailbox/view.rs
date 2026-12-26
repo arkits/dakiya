@@ -9,7 +9,7 @@ use gpuikit::elements::tooltip::tooltip;
 use gpuikit::input::bindings::{Copy, SelectAll};
 use gpuikit::markdown::{MarkdownElement, MarkdownStyle};
 
-use super::{Answer, Content, Mailbox, Reader, Root, View};
+use super::{Answer, Content, Mailbox, PRIMARY, Reader, Root, Tab, View, narrowed};
 use crate::menu::*;
 use crate::theme::{Palette, PaletteExt, alpha, icon, tool};
 use crate::ui;
@@ -43,7 +43,7 @@ fn folder_icon(role: Role) -> Svg {
         Role::All => Icons::card_stack(),
         Role::Junk => Icons::circle_backslash(),
         Role::Trash => Icons::trash(),
-        Role::Other => Icons::bookmark(),
+        Role::Other | Role::Category => Icons::bookmark(),
     }
 }
 
@@ -96,7 +96,7 @@ impl Mailbox {
         let p = cx.palette();
         let mut rows: Vec<AnyElement> = Vec::new();
         if self.accounts.len() > 1 {
-            let unread = self.folders.iter().filter(|f| f.role == Role::Inbox).map(|f| f.unread).sum();
+            let unread = self.folders.iter().filter(|f| f.role == Role::Inbox).map(|f| self.inbox_unread(f)).sum();
             rows.push(
                 self.sidebar_row("all", Icons::envelope_open(), "All inboxes".into(), unread, View::AllInboxes, cx).into_any_element(),
             );
@@ -135,9 +135,13 @@ impl Mailbox {
                     .on_click(cx.listener(move |this, _, window, cx| this.open_form(Some(account.clone()), window, cx)))
                     .into_any_element(),
             );
-            for f in self.folders.iter().filter(|f| f.account == a.id) {
+            for f in self.folders.iter().filter(|f| f.account == a.id && f.role != Role::Category) {
                 // Only where it means "to do": not in Trash, Sent or All Mail.
-                let unread = if matches!(f.role, Role::Inbox | Role::Other | Role::Junk) { f.unread } else { 0 };
+                let unread = match f.role {
+                    Role::Inbox => self.inbox_unread(f),
+                    Role::Other | Role::Junk => f.unread,
+                    _ => 0,
+                };
                 let view = if self.accounts.len() == 1 && f.role == Role::Inbox { View::AllInboxes } else { View::Folder(f.id) };
                 rows.push(
                     self.sidebar_row(("folder", f.id as usize), folder_icon(f.role), folder_name(f), unread, view, cx).into_any_element(),
@@ -182,6 +186,39 @@ impl Mailbox {
                             .on_click(cx.listener(|this, _, window, cx| this.open_form(None, window, cx))),
                     ),
             )
+    }
+
+    /// Like Gmail, count only what is in Primary.
+    fn inbox_unread(&self, inbox: &Folder) -> u32 {
+        narrowed(&self.folders, inbox, PRIMARY).map_or(0, |f| f.unread)
+    }
+
+    fn tab_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let p = cx.palette();
+        let tabs = self.tabs();
+        (!tabs.is_empty() && self.search.is_none()).then(|| {
+            div().id("tabs").flex_none().px(px(12.)).pb(px(8.)).flex().gap(px(2.)).overflow_x_scroll().children(tabs.into_iter().map(
+                |tab| {
+                    let (label, on) = (if let Tab::Category(name) = tab { name } else { "All" }, self.tab == tab);
+                    let unread = self.unread_in(tab);
+                    div()
+                        .id(label)
+                        .flex_none()
+                        .h(px(24.))
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(6.))
+                        .text_size(px(12.))
+                        .cursor_pointer()
+                        .when(on, |d| d.bg(p.selected).font_weight(FontWeight::MEDIUM))
+                        .when(!on, |d| d.text_color(p.muted).hover(move |s| s.bg(p.hover)))
+                        .child(label)
+                        .tooltip(tooltip(if unread == 0 { "Nothing unread".into() } else { format!("{unread} unread") }))
+                        .on_click(cx.listener(move |this, _, window, cx| this.open_tab(tab, window, cx)))
+                },
+            ))
+        })
     }
 
     fn list_row(&self, i: usize, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -292,7 +329,7 @@ impl Mailbox {
                 let folders: Vec<&Folder> = shown.iter().filter_map(|id| self.folder(*id)).collect();
                 let title = match (view, folders.as_slice()) {
                     (View::AllInboxes, _) if self.accounts.len() > 1 => "All inboxes".into(),
-                    (_, [f, ..]) => folder_name(f),
+                    (_, [f, ..]) if f.role != Role::Category => folder_name(f),
                     _ => "Inbox".into(),
                 };
                 let total: u32 = folders.iter().map(|f| f.total).sum();
@@ -360,6 +397,7 @@ impl Mailbox {
                         )
                     }),
             )
+            .children(self.tab_bar(cx))
             .children(note.map(|n| {
                 div()
                     .flex_none()

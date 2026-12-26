@@ -7,6 +7,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
 const IMAP: u16 = 31143;
+/// scripts/fake-gmail.py
+const GMAIL: u16 = 31144;
 const POP: u16 = 31110;
 const SMTP: u16 = 31025;
 
@@ -58,7 +60,11 @@ struct Raw(BufReader<TcpStream>, u32);
 
 impl Raw {
     async fn login(user: &str) -> Self {
-        let mut r = Self(BufReader::new(TcpStream::connect(("127.0.0.1", IMAP)).await.unwrap()), 0);
+        Self::login_at(IMAP, user).await
+    }
+
+    async fn login_at(port: u16, user: &str) -> Self {
+        let mut r = Self(BufReader::new(TcpStream::connect(("127.0.0.1", port)).await.unwrap()), 0);
         let mut greeting = String::new();
         r.0.read_line(&mut greeting).await.unwrap();
         r.run(&format!("LOGIN {user} secret")).await;
@@ -363,6 +369,79 @@ async fn bad_password_saves_nothing() {
     assert!(format!("{err:#}").contains("rejected"), "{err:#}");
     assert!(Config::load(dir.path()).unwrap().accounts.is_empty());
     assert!(!std::fs::read_to_string(dir.path().join("secrets.json")).unwrap().contains("wrong"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-servers.sh"]
+async fn gmail_categories() {
+    unsafe { std::env::set_var("DAKIYA_SECRETS", "file") };
+    let dir = tempfile::tempdir().unwrap();
+    let mail = Mail::open_at(dir.path()).unwrap();
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let user = format!("g{nanos}@gmail.com");
+    let mut raw = Raw::login_at(GMAIL, &user).await;
+    // 40 messages for people among 1,600 promotions, and one of a kind that has no tab.
+    let message = |category: &str, n: u32| {
+        format!("From: a@example.com\nSubject: {category} {n}\nMessage-ID: <{category}{n}@x>\nX-Category: {category}\n\nbody\n")
+    };
+    for n in 0..1_600 {
+        raw.append("INBOX", &message("promotions", n)).await;
+        if n % 40 == 0 {
+            raw.append("INBOX", &message("primary", n)).await;
+        }
+    }
+    raw.append("INBOX", &message("purchases", 1)).await;
+
+    let mut a = Account::gmail("g", &user, "", dakiya_core::Auth::Password);
+    a.incoming = local(GMAIL);
+    mail.add_account(a, Some("secret"), |_| {}).await.unwrap();
+    mail.sync_account("g").await.unwrap();
+
+    let folder = |name: &str| mail.find_folder("g", name).unwrap();
+    let subjects =
+        |name: &str| -> Vec<String> { mail.list(&[folder(name).id], 10_000, 0).unwrap().into_iter().map(|e| e.subject).collect() };
+    let counts = |name: &str| (folder(name).total, folder(name).unread);
+    assert_eq!((counts("inbox"), counts("primary"), counts("promotions")), ((1_641, 1_641), (41, 41), (1_600, 1_600)));
+    assert_eq!(counts("social"), (0, 0));
+    // All of Primary, although most of it is older than the inbox's first page.
+    let primary = subjects("primary");
+    assert_eq!((primary.len(), primary[0].as_str(), primary[40].as_str()), (41, "purchases 1", "primary 0"));
+    assert_eq!((subjects("inbox").len(), subjects("promotions").len()), (300, 300));
+
+    // Older pages, down to the first message.
+    let promotions = folder("promotions").id;
+    let mut pages = Vec::new();
+    loop {
+        match mail.load_older(promotions).await.unwrap() {
+            0 => break,
+            n => pages.push(n),
+        }
+    }
+    assert_eq!(pages, [300, 300, 300, 300, 100]);
+
+    // Reading in one place counts in both, here and after hearing from the server.
+    let e = mail.list(&[folder("primary").id], 1, 0).unwrap().remove(0);
+    mail.set_read(e.id, true).await.unwrap();
+    raw.append("INBOX", &message("primary", 9_999)).await;
+    raw.append("INBOX", &message("social", 1)).await;
+    for _ in 0..2 {
+        mail.sync_account("g").await.unwrap();
+        assert_eq!((counts("inbox"), counts("primary"), counts("social")), ((1_643, 1_642), (42, 41), (1, 1)));
+    }
+    assert_eq!(subjects("primary")[..2], ["primary 9999", "purchases 1"]);
+
+    // A local search finds a message once, and only inside a category if asked.
+    assert_eq!(mail.search_local(None, None, "primary 9999", 10).unwrap().len(), 1);
+    let found = mail.search(None, Some(promotions), "purchases", 10).await.unwrap();
+    assert!(found.hits.is_empty(), "{:?}", found.hits);
+
+    // Gone from the inbox means gone from the tab.
+    let e = mail.list(&[folder("primary").id], 1, 0).unwrap().remove(0);
+    mail.trash(e.id).await.unwrap();
+    assert_eq!((counts("inbox").0, counts("primary").0), (1_642, 41));
+    assert!(!subjects("inbox").contains(&e.subject));
+    let e = mail.list(&[folder("primary").id], 1, 0).unwrap().remove(0);
+    assert!(mail.move_to(e.id, promotions).await.is_err());
 }
 
 async fn http(path: &str) -> String {

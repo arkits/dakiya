@@ -182,6 +182,11 @@ impl Imap {
         tokio::time::timeout(COMMAND_TIMEOUT, work).await.map_err(|_| anyhow!("timed out"))?.with_context(|| format!("IMAP {name}"))
     }
 
+    /// Whether the server understands Gmail's extensions.
+    pub fn is_gmail(&self) -> bool {
+        self.caps.gmail
+    }
+
     pub async fn noop(&mut self) -> Result<()> {
         self.run("NOOP", |_| {}).await
     }
@@ -301,8 +306,12 @@ impl Imap {
 
     /// `(uid, flags)` for a UID range.
     pub async fn flags(&mut self, from: u32, to: u32) -> Result<Vec<(u32, u32)>> {
+        self.fetch_flags(&format!("{from}:{to}")).await
+    }
+
+    async fn fetch_flags(&mut self, set: &str) -> Result<Vec<(u32, u32)>> {
         let mut out = Vec::new();
-        self.run(&format!("UID FETCH {from}:{to} (UID FLAGS)"), |r| {
+        self.run(&format!("UID FETCH {set} (UID FLAGS)"), |r| {
             let Response::Fetch(_, attrs) = r else { return };
             let (mut uid, mut flags) = (None, None);
             for a in attrs {
@@ -317,6 +326,14 @@ impl Imap {
             }
         })
         .await?;
+        Ok(out)
+    }
+
+    pub async fn flags_of(&mut self, uids: &[u32]) -> Result<Vec<(u32, u32)>> {
+        let mut out = Vec::new();
+        for chunk in uids.chunks(1_000) {
+            out.extend(self.fetch_flags(&uid_set(chunk.iter().copied())).await?);
+        }
         Ok(out)
     }
 

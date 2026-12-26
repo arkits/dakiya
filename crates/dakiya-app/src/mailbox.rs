@@ -12,7 +12,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use dakiya_core::html::{WebPage, WebTheme, web_page};
-use dakiya_core::{Account, Body, Draft, Envelope, Event, Folder, Mail, Role};
+use dakiya_core::{Account, Body, CATEGORIES, Draft, Envelope, Event, Folder, Mail, Role};
 use gpui::prelude::*;
 use gpui::{
     App, ClipboardItem, Context, Entity, FocusHandle, Focusable, ScrollHandle, ScrollStrategy, SharedString, Subscription, Task,
@@ -37,6 +37,39 @@ const MAX_HITS: u32 = 200;
 enum View {
     AllInboxes,
     Folder(i64),
+}
+
+/// Which part of the inboxes to show: one of Gmail's categories, or everything.
+/// Other accounts have no categories, and their mail counts as primary.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Category(&'static str),
+    All,
+}
+
+const PRIMARY: Tab = Tab::Category(CATEGORIES[0]);
+
+/// The folders behind a view.
+fn shown(folders: &[Folder], view: View, tab: Tab) -> Vec<i64> {
+    let inboxes: Vec<&Folder> = match view {
+        View::AllInboxes => folders.iter().filter(|f| f.role == Role::Inbox).collect(),
+        View::Folder(id) => folders.iter().filter(|f| f.id == id).collect(),
+    };
+    inboxes.into_iter().filter_map(|f| narrowed(folders, f, tab)).map(|f| f.id).collect()
+}
+
+/// The part of `inbox` that belongs in `tab`. Folders other than an inbox stay whole.
+fn narrowed<'a>(folders: &'a [Folder], inbox: &'a Folder, tab: Tab) -> Option<&'a Folder> {
+    let mut categories = folders.iter().filter(|f| f.role == Role::Category && f.account == inbox.account).peekable();
+    let name = match tab {
+        Tab::Category(name) if inbox.role == Role::Inbox => name,
+        _ => return Some(inbox),
+    };
+    if categories.peek().is_none() {
+        return (tab == PRIMARY).then_some(inbox);
+    }
+    // The whole inbox until the categories have been synced for the first time.
+    categories.find(|f| f.name == name).map(|f| if tab == PRIMARY && f.uid_validity == 0 { inbox } else { f })
 }
 
 enum Reader {
@@ -73,6 +106,7 @@ pub struct Mailbox {
     accounts: Vec<Account>,
     folders: Vec<Folder>,
     view: View,
+    tab: Tab,
     list: Vec<Envelope>,
     /// Being moved away. Hidden at once, before the server confirms.
     leaving: HashSet<i64>,
@@ -168,6 +202,7 @@ impl Mailbox {
         let folders = mail.folders(None).unwrap_or_default();
         let mut this = Self {
             view: View::AllInboxes,
+            tab: PRIMARY,
             folders,
             list: Vec::new(),
             leaving: HashSet::new(),
@@ -239,15 +274,41 @@ impl Mailbox {
         }
     }
 
-    fn inboxes(&self) -> Vec<i64> {
-        self.folders.iter().filter(|f| f.role == Role::Inbox).map(|f| f.id).collect()
+    fn shown_folders(&self) -> Vec<i64> {
+        shown(&self.folders, self.view, self.tab)
     }
 
-    fn shown_folders(&self) -> Vec<i64> {
-        match self.view {
-            View::AllInboxes => self.inboxes(),
-            View::Folder(id) => vec![id],
+    /// The tabs of the current view that have mail in them, or none if a single
+    /// one would hold everything.
+    fn tabs(&self) -> Vec<Tab> {
+        let accounts: HashSet<&str> = match self.view {
+            View::AllInboxes => self.accounts.iter().map(|a| a.id.as_str()).collect(),
+            View::Folder(id) => self.folder(id).filter(|f| f.role == Role::Inbox).map(|f| f.account.as_str()).into_iter().collect(),
+        };
+        let used = |name: &str| {
+            self.folders.iter().any(|f| f.role == Role::Category && f.name == name && f.total > 0 && accounts.contains(f.account.as_str()))
+        };
+        let others: Vec<Tab> = CATEGORIES[1..].iter().filter(|n| used(n)).map(|n| Tab::Category(n)).collect();
+        if others.is_empty() {
+            return others;
         }
+        [PRIMARY].into_iter().chain(others).chain([Tab::All]).collect()
+    }
+
+    /// Unread messages in a tab of the current view.
+    fn unread_in(&self, tab: Tab) -> u32 {
+        shown(&self.folders, self.view, tab).into_iter().filter_map(|id| self.folder(id)).map(|f| f.unread).sum()
+    }
+
+    fn open_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tab != tab {
+            self.tab = tab;
+            self.list.clear();
+            self.deselect();
+            self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+            self.reload(cx);
+        }
+        self.open_view(self.view, window, cx);
     }
 
     fn folder(&self, id: i64) -> Option<&Folder> {
@@ -260,17 +321,13 @@ impl Mailbox {
             self.reload_again = true;
             return;
         }
-        let (mail, view) = (self.mail.clone(), self.view);
+        let (mail, view, tab) = (self.mail.clone(), self.view, self.tab);
         let hits: Vec<i64> = self.search.iter().flat_map(|s| &s.hits).map(|e| e.id).collect();
         let selected = self.selected.as_ref().map(|e| e.id);
         cx.spawn(async move |this, cx| {
             let loaded = rt::blocking(move || -> anyhow::Result<_> {
                 let folders = mail.folders(None)?;
-                let shown: Vec<i64> = match view {
-                    View::AllInboxes => folders.iter().filter(|f| f.role == Role::Inbox).map(|f| f.id).collect(),
-                    View::Folder(id) => vec![id],
-                };
-                let list = mail.list(&shown, MAX_ROWS, 0)?;
+                let list = mail.list(&shown(&folders, view, tab), MAX_ROWS, 0)?;
                 // Hits that were moved are gone; the others may have new flags.
                 let hits: HashMap<i64, Option<Envelope>> = hits.into_iter().map(|id| (id, mail.envelope(id).ok())).collect();
                 let selected = selected.and_then(|id| mail.envelope(id).ok());
@@ -282,8 +339,13 @@ impl Mailbox {
                 match loaded {
                     Ok((folders, list, mut hits, selected, disk_bytes)) => {
                         this.folders = folders;
+                        // Its last message may just have left.
+                        if this.tab != PRIMARY && !this.tabs().contains(&this.tab) {
+                            this.tab = PRIMARY;
+                            this.reload_again = true;
+                        }
                         this.disk_bytes = disk_bytes;
-                        if this.view == view {
+                        if this.view == view && this.tab == tab {
                             this.list = list;
                             this.list.retain(|e| !this.leaving.contains(&e.id));
                         }

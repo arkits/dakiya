@@ -25,6 +25,9 @@ const PAGE: u32 = 300;
 const MAX_CATCH_UP: usize = 2_000;
 /// Connections per account. Gmail allows 15 in total across all clients.
 const MAX_CONNECTIONS: usize = 4;
+/// How long to trust the sums that are kept for a category. Counting again
+/// means listing all of its messages.
+const RECOUNT: Duration = Duration::from_secs(6 * 60 * 60);
 /// Largest embedded image to show, as transferred.
 const MAX_INLINE: u64 = 25 << 20;
 /// Check a pooled connection before reuse if it sat idle this long.
@@ -67,6 +70,8 @@ struct Inner {
     tokens: Tokenizer,
     pools: Mutex<HashMap<String, Arc<Pool>>>,
     events: broadcast::Sender<Event>,
+    /// When all messages of a category were last counted.
+    counted: Mutex<HashMap<i64, Instant>>,
 }
 
 struct Pool {
@@ -121,6 +126,7 @@ impl Mail {
             secrets,
             pools: Mutex::default(),
             events: broadcast::channel(256).0,
+            counted: Mutex::default(),
             config: RwLock::new(config),
         };
         Ok(Self { inner: Arc::new(inner) })
@@ -337,12 +343,28 @@ impl Mail {
             self.inner.store.set_folders(&account.id, &[("INBOX".into(), "Inbox".into(), Role::Inbox)])?;
         } else {
             let mut c = self.lease(&account, Duration::ZERO).await?;
-            let folders = c.folders().await?;
+            let mut folders = c.folders().await?;
+            if c.is_gmail()
+                && let Some(inbox) = folders.iter().find(|f| f.2 == Role::Inbox).map(|f| f.0.clone())
+            {
+                folders.extend(Folder::categories(&inbox));
+            }
             c.done();
             self.inner.store.set_folders(&account.id, &folders)?;
         }
-        let inbox = self.find_folder(&account.id, "inbox")?;
-        self.sync_folder(inbox.id).await
+        self.sync_inbox(&account.id).await
+    }
+
+    /// Refresh the inbox and, on Gmail, its categories.
+    async fn sync_inbox(&self, account: &str) -> Result<()> {
+        self.sync_folder(self.find_folder(account, "inbox")?.id).await?;
+        for f in self.folders(Some(account))?.iter().filter(|f| f.role == Role::Category) {
+            // The inbox itself is what counts.
+            if let Err(e) = self.sync_folder(f.id).await {
+                tracing::warn!("category {}: {e:#}", f.name);
+            }
+        }
+        Ok(())
     }
 
     /// Update the unread counts of every folder. One round trip each.
@@ -352,9 +374,9 @@ impl Mail {
             return Ok(());
         }
         let mut c = self.imap(&account).await?;
-        for f in self.folders(Some(&account.id))? {
+        for f in self.folders(Some(&account.id))?.into_iter().filter(|f| f.role != Role::Category) {
             // One unreadable folder shouldn't hide the others' counts.
-            match c.counts(&f.path).await {
+            match c.counts(f.mailbox()).await {
                 Ok(n) if n != (f.total, f.unread) => {
                     self.inner.store.set_counts(f.id, n.0, n.1)?;
                     self.changed(&f);
@@ -377,10 +399,13 @@ impl Mail {
             self.changed(&f);
             return Ok(());
         }
+        if let Some(filter) = f.filter() {
+            return self.sync_category(&account, &f, &filter).await;
+        }
         let store = &self.inner.store;
         let mut c = self.lease(&account, Duration::ZERO).await?;
-        let (total, unread) = c.counts(&f.path).await?;
-        let m = c.select(&f.path).await?;
+        let (total, unread) = c.counts(f.mailbox()).await?;
+        let m = c.select(f.mailbox()).await?;
         let validity = m.uid_validity.unwrap_or(0);
         if f.uid_validity != 0 && f.uid_validity != validity {
             store.reset_folder(f.id)?;
@@ -431,6 +456,70 @@ impl Mail {
         Ok(())
     }
 
+    /// The same for a category, whose messages are scattered over the inbox.
+    async fn sync_category(&self, account: &Account, f: &Folder, filter: &str) -> Result<()> {
+        let store = &self.inner.store;
+        let mut c = self.lease(account, Duration::ZERO).await?;
+        let m = c.select(f.mailbox()).await?;
+        let validity = m.uid_validity.unwrap_or(0);
+        if f.uid_validity != 0 && f.uid_validity != validity {
+            store.reset_folder(f.id)?;
+            self.inner.counted.lock().unwrap().remove(&f.id);
+        }
+        let f = &self.folder(f.id)?;
+        let (modseq, next) = (m.highest_modseq.unwrap_or(0), m.uid_next.unwrap_or(0));
+        let recount = self.inner.counted.lock().unwrap().get(&f.id).is_none_or(|t| t.elapsed() > RECOUNT);
+        if !recount && modseq != 0 && modseq == f.modseq && next == f.uid_next {
+            c.done();
+            return Ok(());
+        }
+
+        let mut window: HashMap<u32, u32> = store.window(f.id)?.into_iter().collect();
+        // Everything when counting, otherwise only the part that is cached.
+        let oldest = window.keys().min().copied().unwrap_or(0);
+        let range = if recount || window.is_empty() { String::new() } else { format!("UID {oldest}:* ") };
+        let found = if m.exists == 0 { Vec::new() } else { c.search(&format!("{range}{filter}")).await? };
+        let mut current: Vec<u32> = found.iter().copied().filter(|u| *u >= oldest).collect();
+        if current.iter().filter(|u| !window.contains_key(u)).count() > MAX_CATCH_UP {
+            store.remove(f.id, &window.keys().copied().collect::<Vec<_>>())?;
+            window.clear();
+        }
+        if window.is_empty() {
+            current.truncate(PAGE as usize);
+        }
+
+        let here: std::collections::HashSet<u32> = current.iter().copied().collect();
+        let gone: Vec<u32> = window.keys().copied().filter(|u| !here.contains(u)).collect();
+        let (kept, fresh): (Vec<u32>, Vec<u32>) = current.iter().partition(|u| window.contains_key(u));
+        let mut changed = c.flags_of(&kept).await?;
+        changed.retain(|(u, flags)| window.get(u) != Some(flags));
+        let fetched = c.headers_by_uid(&fresh).await?;
+
+        let is_unread = |flags: u32| (flags & SEEN == 0) as i64;
+        let (total, unread) = if recount {
+            let unseen = if found.is_empty() { Vec::new() } else { c.search(&format!("UNSEEN {filter}")).await? };
+            (found.len() as i64, unseen.len() as i64)
+        } else {
+            let mut unread = f.unread as i64;
+            unread += fetched.iter().map(|m| is_unread(m.flags)).sum::<i64>();
+            unread -= gone.iter().map(|u| is_unread(window[u])).sum::<i64>();
+            unread += changed.iter().map(|(u, flags)| is_unread(*flags) - is_unread(window[u])).sum::<i64>();
+            (f.total as i64 + fetched.len() as i64 - gone.len() as i64, unread)
+        };
+        c.done();
+
+        store.remove(f.id, &gone)?;
+        store.set_flags(f.id, &changed)?;
+        store.upsert(f.id, &fetched, true)?;
+        store.set_counts(f.id, total.max(0) as u32, unread.max(0) as u32)?;
+        store.set_sync_state(f.id, validity, next, modseq)?;
+        if recount {
+            self.inner.counted.lock().unwrap().insert(f.id, Instant::now());
+        }
+        self.changed(f);
+        Ok(())
+    }
+
     /// Fetch the page before the oldest cached message. Returns how many
     /// messages were added; 0 means the start of the folder.
     pub async fn load_older(&self, folder: i64) -> Result<usize> {
@@ -444,7 +533,22 @@ impl Mail {
             return Ok(self.inner.store.window(f.id)?.len());
         };
         let mut c = self.imap(&account).await?;
-        c.open(&f.path, f.uid_validity).await?;
+        c.open(f.mailbox(), f.uid_validity).await?;
+        if let Some(filter) = f.filter() {
+            // Look back in growing steps, because listing all older messages of
+            // a large category for each page would add up.
+            let (mut older, mut before, mut step) = (Vec::new(), oldest, 5_000);
+            while older.len() < PAGE as usize && before > 1 {
+                let from = before.saturating_sub(step).max(1);
+                older.extend(c.search(&format!("UID {from}:{} {filter}", before - 1)).await?);
+                (before, step) = (from, step.saturating_mul(4));
+            }
+            older.truncate(PAGE as usize);
+            let added = c.headers_by_uid(&older).await?;
+            c.done();
+            self.inner.store.upsert(f.id, &added, true)?;
+            return Ok(added.len());
+        }
         // If the oldest cached message was deleted meanwhile, its successor in
         // the folder isn't known; list the older UIDs instead.
         let added = match c.sequence_of(oldest).await? {
@@ -554,15 +658,15 @@ impl Mail {
         // A connection of its own: IDLE occupies it completely.
         let mut c = Imap::connect(account, &self.credential(account).await?).await?;
         let mut counted = Instant::now();
-        c.select(&inbox.path).await?;
+        c.select(inbox.mailbox()).await?;
         // Mail may have arrived between the first sync and this SELECT.
-        self.sync_folder(inbox.id).await?;
+        self.sync_inbox(&account.id).await?;
         loop {
             // Also checks now and then without being told to, in case a
             // notification got lost, and keeps home routers from dropping
             // the connection as unused.
             c = c.idle(Duration::from_secs(5 * 60)).await?;
-            self.sync_folder(inbox.id).await?;
+            self.sync_inbox(&account.id).await?;
             if counted.elapsed() >= Duration::from_secs(5 * 60) {
                 self.refresh_counts(&account.id).await?;
                 counted = Instant::now();
@@ -587,7 +691,7 @@ impl Mail {
             Protocol::Imap => {
                 let f = self.folder(e.folder_id)?;
                 let mut c = self.imap(&account).await?;
-                c.open(&f.path, f.uid_validity).await?;
+                c.open(f.mailbox(), f.uid_validity).await?;
                 match c.body(e.uid).await {
                     Ok(b) => {
                         c.done();
@@ -599,7 +703,7 @@ impl Mail {
                         tracing::debug!("structured fetch failed, falling back: {err:#}");
                         drop(c);
                         let mut c = self.imap(&account).await?;
-                        c.open(&f.path, f.uid_validity).await?;
+                        c.open(f.mailbox(), f.uid_validity).await?;
                         let raw = c.whole(e.uid).await?;
                         c.done();
                         mime::parse_message(&raw)
@@ -647,7 +751,7 @@ impl Mail {
                 Protocol::Imap => {
                     let f = self.folder(e.folder_id)?;
                     let mut c = self.imap(&account).await?;
-                    c.open(&f.path, f.uid_validity).await?;
+                    c.open(f.mailbox(), f.uid_validity).await?;
                     let raw = c.whole(e.uid).await?;
                     c.done();
                     raw
@@ -657,7 +761,7 @@ impl Mail {
         } else {
             let f = self.folder(e.folder_id)?;
             let mut c = self.imap(&account).await?;
-            c.open(&f.path, f.uid_validity).await?;
+            c.open(f.mailbox(), f.uid_validity).await?;
             let raw = c.section(e.uid, &a.section).await?;
             c.done();
             mime::decode_bytes(&raw, &a.encoding)
@@ -722,14 +826,14 @@ impl Mail {
             // Gmail's All Mail holds everything except spam and trash.
             None => match folders.iter().find(|f| f.role == Role::All) {
                 Some(all) => vec![all],
-                None => folders.iter().filter(|f| !matches!(f.role, Role::Junk | Role::Trash | Role::Flagged)).collect(),
+                None => folders.iter().filter(|f| !matches!(f.role, Role::Junk | Role::Trash | Role::Flagged | Role::Category)).collect(),
             },
         };
         let mut out = SearchResult::default();
         let mut c = self.imap(account).await?;
         for f in targets {
             let found = async {
-                let m = c.select(&f.path).await?;
+                let m = c.select(f.mailbox()).await?;
                 let validity = m.uid_validity.unwrap_or(0);
                 if f.uid_validity != 0 && f.uid_validity != validity {
                     self.inner.store.reset_folder(f.id)?;
@@ -741,7 +845,11 @@ impl Mail {
                 if m.exists == 0 {
                     return Ok(Vec::new());
                 }
-                let mut uids = c.search(&q.to_imap(account.is_gmail())).await?;
+                let mut criteria = q.to_imap(account.is_gmail());
+                if let Some(filter) = f.filter() {
+                    criteria += &format!(" {filter}");
+                }
+                let mut uids = c.search(&criteria).await?;
                 uids.truncate(limit as usize);
                 let have: Vec<u32> = self.inner.store.by_uids(f.id, &uids)?.iter().map(|e| e.uid).collect();
                 let missing: Vec<u32> = uids.iter().copied().filter(|u| !have.contains(u)).collect();
@@ -788,7 +896,7 @@ impl Mail {
         }
         let result = async {
             let mut c = self.imap(&account).await?;
-            c.open(&f.path, f.uid_validity).await?;
+            c.open(f.mailbox(), f.uid_validity).await?;
             c.store(e.uid, flag, on).await?;
             c.done();
             Ok(())
@@ -827,17 +935,23 @@ impl Mail {
         let e = self.envelope(id)?;
         let (from, to) = (self.folder(e.folder_id)?, self.folder(target)?);
         ensure!(from.account == to.account, "can't move mail between accounts");
-        if from.id == to.id {
+        ensure!(to.role != Role::Category, "Gmail decides which mail is in {}", to.name);
+        if from.mailbox() == to.mailbox() {
             return Ok(());
         }
         let account = self.account(&e.account)?;
         let mut c = self.imap(&account).await?;
-        c.open(&from.path, from.uid_validity).await?;
-        c.move_to(e.uid, &to.path).await.with_context(|| format!("moving to {}", to.name))?;
+        c.open(from.mailbox(), from.uid_validity).await?;
+        c.move_to(e.uid, to.mailbox()).await.with_context(|| format!("moving to {}", to.name))?;
         c.done();
-        self.inner.store.remove(from.id, &[e.uid])?;
-        self.inner.store.set_counts(from.id, from.total.saturating_sub(1), from.unread.saturating_sub(e.unread as u32))?;
-        self.changed(&from);
+        // From the inbox and its categories alike.
+        for f in self.folders(Some(&account.id))?.iter().filter(|f| f.mailbox() == from.mailbox()) {
+            if !self.inner.store.by_uids(f.id, &[e.uid])?.is_empty() {
+                self.inner.store.remove(f.id, &[e.uid])?;
+                self.inner.store.set_counts(f.id, f.total.saturating_sub(1), f.unread.saturating_sub(e.unread as u32))?;
+                self.changed(f);
+            }
+        }
         self.changed(&to);
         Ok(())
     }
@@ -897,7 +1011,7 @@ impl Mail {
             .ok_or_else(|| anyhow!("{} has no Sent folder", account.id))?;
         let copy = draft.build(account, true)?.formatted();
         let mut c = self.imap(account).await?;
-        c.append(&sent.path, &copy).await?;
+        c.append(sent.mailbox(), &copy).await?;
         c.done();
         self.changed(&sent);
         Ok(())

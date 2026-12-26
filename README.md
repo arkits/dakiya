@@ -61,6 +61,10 @@ register your own copy once:
 4. Paste its client ID and secret into dakiya, then sign in. Google warns that the
    app isn't verified. It is your own: choose *Advanced*, then continue.
 
+The inbox has Gmail's tabs: *Primary*, *Promotions*, *Social*, *Updates* and
+*Forums*, as far as there is mail in them, and *All*. On the command line they work
+like folders: `dakiya list --folder promotions`.
+
 ### Outlook.com
 
 Microsoft only offers OAuth, and also needs a registered app:

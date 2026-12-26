@@ -78,5 +78,9 @@ against). Core owns a tokio runtime; the UI awaits its handles.
 - No remote content by default. The app shows HTML in a `WKWebView` with scripts,
   navigation and storage off. Embedded (`cid:`) images are fetched when shown and
   not cached. The command line tool turns HTML into text.
+- Gmail's tabs aren't IMAP folders. Each is a search of the inbox
+  (`X-GM-RAW "category:…"`) with a cached window of its own, so *Primary* reaches
+  back as far as it needs to without loading everything in between. *Primary* is
+  whatever is in no other tab.
 - Nothing is deleted permanently. "Delete" moves to Trash.
 - Plaintext connections are refused except to localhost.
