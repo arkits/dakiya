@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use dakiya_core::{Account, Event, Mail, Settings, StorageStats};
 use gpui::prelude::*;
 use gpui::{
-    App, Context, Div, Entity, FocusHandle, Focusable, FontWeight, Global, PathPromptOptions, SharedString, Subscription, Window, div, px,
-    size,
+    App, Context, Div, Entity, FocusHandle, Focusable, FontWeight, Global, PathPromptOptions, SharedString, Subscription, Window, div, img,
+    px, size,
 };
 use gpuikit::DefaultIcons as Icons;
 use tokio::sync::broadcast::error::RecvError;
@@ -16,7 +16,7 @@ use crate::menu::CloseWindow;
 use crate::native::{self, Tab, TabBar};
 use crate::theme::{PaletteExt, alpha, button, icon};
 use crate::ui::{self, group, segmented, setting, switch};
-use crate::{rt, theme};
+use crate::{icons, rt, theme};
 
 const WIDTH: f32 = 620.;
 
@@ -34,7 +34,7 @@ impl Pane {
     /// The window is as tall as its current pane needs.
     fn height(self) -> f32 {
         match self {
-            Pane::General => 128.,
+            Pane::General => 404.,
             Pane::Reading => 208.,
             Pane::Accounts => 520.,
             Pane::Storage => 274.,
@@ -286,7 +286,44 @@ impl SettingsWindow {
             .gap(px(10.))
             .child(div().max_w(px(220.)).truncate().text_color(p.muted).child(name))
             .child(button("folder", "Change…", false, p).on_click(cx.listener(|this, _, _, cx| this.choose_folder(cx))));
-        group([setting("Show unread messages on the Dock icon", None, badge, p), setting("Save attachments to", None, folder, p)], p)
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(group(
+                [setting("Show unread messages on the Dock icon", None, badge, p), setting("Save attachments to", None, folder, p)],
+                p,
+            ))
+            .child(group([self.icons(cx)], p))
+    }
+
+    fn icons(&self, cx: &mut Context<Self>) -> Div {
+        let p = cx.palette();
+        let current = icons::index(self.settings.icon.as_deref());
+        let choices = icons::ALL.iter().enumerate().map(|(i, icon)| {
+            let on = i == current;
+            div()
+                .id(("icon", i))
+                .py(px(6.))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(2.))
+                .rounded(px(10.))
+                .cursor_pointer()
+                .when(on, |d| d.bg(p.selected).font_weight(FontWeight::MEDIUM))
+                .when(!on, |d| d.text_color(p.muted).hover(move |s| s.bg(p.hover)))
+                .child(img(icon.small.clone()).size(px(72.)))
+                .child(div().text_size(px(11.5)).child(icon.label))
+                // The first is the usual one, which needs no setting.
+                .on_click(cx.listener(move |this, _, _, cx| this.change(|s| s.icon = (i > 0).then(|| icon.name.into()), cx)))
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child("App icon")
+            .child(div().grid().grid_cols(5).gap(px(4.)).children(choices.collect::<Vec<_>>()))
     }
 
     fn reading(&self, cx: &mut Context<Self>) -> Div {

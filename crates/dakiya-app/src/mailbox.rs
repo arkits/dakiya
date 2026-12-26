@@ -27,7 +27,7 @@ use crate::native::Sidebar;
 use crate::settings::Target;
 use crate::theme::PaletteExt;
 use crate::web::WebPane;
-use crate::{compose, native, rt, settings, theme};
+use crate::{compose, icons, native, rt, settings, theme};
 
 /// More than the default header limit of a few accounts together. A row is a
 /// few hundred bytes, and only visible ones are laid out.
@@ -895,6 +895,9 @@ impl Mailbox {
         let old = std::mem::replace(&mut self.settings, self.mail.settings());
         self.accounts = self.mail.accounts();
         self.sidebar.iter().for_each(|s| s.show(self.settings.show_sidebar));
+        if old.icon != self.settings.icon {
+            icons::apply(self.settings.icon.as_deref());
+        }
         self.update_badge();
         if let (Reader::Ready { content: Content::Web { images, .. }, .. }, Some(e)) = (&self.reader, &self.selected) {
             let current = *images;

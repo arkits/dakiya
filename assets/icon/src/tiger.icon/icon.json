@@ -1,0 +1,158 @@
+{
+  "fill-specializations": [
+    {
+      "value": {
+        "linear-gradient": [
+          "srgb:0.24706,0.70980,0.54118,1.00000",
+          "srgb:0.05098,0.36863,0.33333,1.00000"
+        ],
+        "orientation": {
+          "start": {
+            "x": 0.5,
+            "y": 0
+          },
+          "stop": {
+            "x": 0.5,
+            "y": 1
+          }
+        }
+      }
+    },
+    {
+      "appearance": "dark",
+      "value": {
+        "linear-gradient": [
+          "srgb:0.04706,0.25098,0.21961,1.00000",
+          "srgb:0.01176,0.09020,0.07843,1.00000"
+        ],
+        "orientation": {
+          "start": {
+            "x": 0.5,
+            "y": 0
+          },
+          "stop": {
+            "x": 0.5,
+            "y": 1
+          }
+        }
+      }
+    }
+  ],
+  "groups": [
+    {
+      "layers": [
+        {
+          "glass": true,
+          "image-name": "nose.svg",
+          "name": "nose",
+          "opacity": 1
+        },
+        {
+          "glass": false,
+          "image-name": "eyes.svg",
+          "name": "eyes",
+          "opacity": 1
+        },
+        {
+          "glass": false,
+          "image-name": "brow.svg",
+          "name": "brow",
+          "opacity": 1
+        }
+      ],
+      "lighting": "individual",
+      "specular": true,
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.5
+      },
+      "translucency": {
+        "enabled": false,
+        "value": 0
+      }
+    },
+    {
+      "layers": [
+        {
+          "glass": true,
+          "image-name": "flap.svg",
+          "name": "flap",
+          "opacity": 1
+        }
+      ],
+      "lighting": "individual",
+      "specular": true,
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.5
+      },
+      "translucency": {
+        "enabled": false,
+        "value": 0
+      }
+    },
+    {
+      "layers": [
+        {
+          "glass": false,
+          "image-name": "cheeks.svg",
+          "name": "cheeks",
+          "opacity": 1
+        },
+        {
+          "glass": false,
+          "image-name": "muzzle.svg",
+          "name": "muzzle",
+          "opacity": 1
+        },
+        {
+          "glass": true,
+          "image-name": "face.svg",
+          "name": "face",
+          "opacity": 1
+        }
+      ],
+      "lighting": "individual",
+      "specular": true,
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.5
+      },
+      "translucency": {
+        "enabled": false,
+        "value": 0
+      }
+    },
+    {
+      "layers": [
+        {
+          "glass": false,
+          "image-name": "inner-ears.svg",
+          "name": "inner-ears",
+          "opacity": 1
+        },
+        {
+          "glass": true,
+          "image-name": "ears.svg",
+          "name": "ears",
+          "opacity": 1
+        }
+      ],
+      "lighting": "individual",
+      "specular": true,
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.5
+      },
+      "translucency": {
+        "enabled": false,
+        "value": 0
+      }
+    }
+  ],
+  "supported-platforms": {
+    "squares": [
+      "macOS"
+    ]
+  }
+}

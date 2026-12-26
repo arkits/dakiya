@@ -1,0 +1,158 @@
+{
+  "fill-specializations": [
+    {
+      "value": {
+        "linear-gradient": [
+          "srgb:0.29412,0.24706,0.65882,1.00000",
+          "srgb:0.10196,0.08627,0.31373,1.00000"
+        ],
+        "orientation": {
+          "start": {
+            "x": 0.5,
+            "y": 0
+          },
+          "stop": {
+            "x": 0.5,
+            "y": 1
+          }
+        }
+      }
+    },
+    {
+      "appearance": "dark",
+      "value": {
+        "linear-gradient": [
+          "srgb:0.16471,0.14118,0.40784,1.00000",
+          "srgb:0.03922,0.03137,0.14118,1.00000"
+        ],
+        "orientation": {
+          "start": {
+            "x": 0.5,
+            "y": 0
+          },
+          "stop": {
+            "x": 0.5,
+            "y": 1
+          }
+        }
+      }
+    }
+  ],
+  "groups": [
+    {
+      "layers": [
+        {
+          "glass": true,
+          "image-name": "base.svg",
+          "name": "base",
+          "opacity": 1
+        },
+        {
+          "glass": true,
+          "image-name": "cap.svg",
+          "name": "cap",
+          "opacity": 1
+        }
+      ],
+      "lighting": "individual",
+      "specular": true,
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.5
+      },
+      "translucency": {
+        "enabled": false,
+        "value": 0
+      }
+    },
+    {
+      "layers": [
+        {
+          "glass": true,
+          "image-name": "seal.svg",
+          "name": "seal",
+          "opacity": 1
+        },
+        {
+          "glass": true,
+          "image-name": "flap.svg",
+          "name": "flap",
+          "opacity": 1
+        },
+        {
+          "glass": true,
+          "image-name": "letter.svg",
+          "name": "letter",
+          "opacity": 1
+        }
+      ],
+      "lighting": "individual",
+      "specular": true,
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.5
+      },
+      "translucency": {
+        "enabled": false,
+        "value": 0
+      }
+    },
+    {
+      "layers": [
+        {
+          "glass": true,
+          "image-name": "pane.svg",
+          "name": "pane",
+          "opacity": 1
+        }
+      ],
+      "lighting": "individual",
+      "specular": true,
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.5
+      },
+      "translucency": {
+        "enabled": false,
+        "value": 0
+      }
+    },
+    {
+      "layers": [
+        {
+          "glass": true,
+          "image-name": "handle.svg",
+          "name": "handle",
+          "opacity": 1
+        },
+        {
+          "glass": false,
+          "image-name": "glow-inner.svg",
+          "name": "glow-inner",
+          "opacity": 0.6
+        },
+        {
+          "glass": false,
+          "image-name": "glow-outer.svg",
+          "name": "glow-outer",
+          "opacity": 0.35
+        }
+      ],
+      "lighting": "individual",
+      "specular": true,
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0
+      },
+      "translucency": {
+        "enabled": false,
+        "value": 0
+      }
+    }
+  ],
+  "supported-platforms": {
+    "squares": [
+      "macOS"
+    ]
+  }
+}

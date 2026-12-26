@@ -4,6 +4,7 @@ mod account_form;
 mod compose;
 #[cfg(feature = "drive")]
 mod drive;
+mod icons;
 mod mailbox;
 mod menu;
 mod native;
@@ -44,6 +45,7 @@ fn main() {
         })
         .detach();
         if let Ok(mail) = &mail {
+            icons::apply(mail.settings().icon.as_deref());
             cx.set_global(settings::AppMail(mail.clone()));
         }
         // Transparent only where the sidebar is. See [`native::Sidebar`].

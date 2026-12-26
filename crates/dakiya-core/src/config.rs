@@ -28,6 +28,9 @@ pub struct Settings {
     /// Unread messages on the Dock icon.
     pub dock_badge: bool,
     pub show_sidebar: bool,
+    /// Name of the app's icon. Unset means the usual one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
     /// Account that new messages are from. Unset means the first one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_account: Option<String>,
@@ -44,6 +47,7 @@ impl Default for Settings {
             text_size: 100,
             dock_badge: true,
             show_sidebar: true,
+            icon: None,
             default_account: None,
             attachments: None,
         }

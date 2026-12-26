@@ -1,4 +1,4 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<img src="assets/icon/dakiya.png" width="96" height="96" alt="">
 
 # dakiya
 
@@ -109,6 +109,9 @@ Search understands `from:`, `to:`, `subject:`, `after:2026-01-31`, `before:`,
 `is:unread`, `is:starred`, `has:attachment` and quoted phrases. Gmail accounts take
 all of Gmail's own operators.
 
+Settings > General has nine more app icons. The Dock keeps your choice after dakiya quits.
+Only the default one follows macOS's dark, clear and tinted icon styles.
+
 ## Command line
 
 ```sh
@@ -153,6 +156,7 @@ scripts/test-servers.sh      # against Dovecot and Mailpit in Docker
 
 `DAKIYA_HOME` and `DAKIYA_SECRETS=file` keep a test setup away from your own.
 [`drive.rs`](crates/dakiya-app/src/drive.rs) runs the app offscreen from a script and
-takes screenshots. [PLAN.md](PLAN.md) has the design and what comes next.
+takes screenshots. [`assets/icon/build.py`](assets/icon/build.py) draws the app icons,
+and needs Xcode. [PLAN.md](PLAN.md) has the design and what comes next.
 
 Created in [T3 Code](https://t3.codes).

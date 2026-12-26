@@ -4,13 +4,13 @@
 use gpui::Window;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSAutoresizingMaskOptions, NSColor, NSImage, NSSplitViewController, NSSplitViewItem, NSToolbar, NSToolbarDelegate,
     NSToolbarDisplayMode, NSToolbarItem, NSToolbarItemIdentifier, NSView, NSViewController, NSWindow, NSWindowOrderingMode,
     NSWindowToolbarStyle,
 };
-use objc2_foundation::{NSArray, NSString, ns_string};
+use objc2_foundation::{NSArray, NSBundle, NSData, NSDistributedNotificationCenter, NSString, NSUserDefaults, ns_string};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 /// gpui's own view in `window`, which it draws everything into.
@@ -78,6 +78,31 @@ pub fn dock_badge(count: u32) {
     let Some(mtm) = MainThreadMarker::new() else { return };
     let label = (count > 0).then(|| NSString::from_str(&count.to_string()));
     NSApplication::sharedApplication(mtm).dockTile().setBadgeLabel(label.as_deref());
+}
+
+/// Replace the app's icon with a picture, or go back to its own.
+///
+/// This only lasts until the app quits. The name is left for the plug-in that
+/// the Dock then asks; see `dock-tile`.
+pub fn set_app_icon(name: Option<&str>, image: Option<&[u8]>) {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let image = image.and_then(|bytes| NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(bytes)));
+    // SAFETY: called on the main thread, with an image or nothing.
+    unsafe { NSApplication::sharedApplication(mtm).setApplicationIconImage(image.as_deref()) };
+
+    let Some(id) = NSBundle::mainBundle().bundleIdentifier() else { return };
+    let (defaults, key) = (NSUserDefaults::standardUserDefaults(), ns_string!("icon"));
+    if defaults.stringForKey(key).map(|n| n.to_string()).as_deref() == name {
+        return;
+    }
+    match name {
+        // SAFETY: strings are allowed in the defaults.
+        Some(name) => unsafe { defaults.setObject_forKey(Some(&NSString::from_str(name)), key) },
+        None => defaults.removeObjectForKey(key),
+    }
+    let changed = NSString::from_str(&format!("{id}.icon"));
+    // SAFETY: there is no object that could be of the wrong type.
+    unsafe { NSDistributedNotificationCenter::defaultCenter().postNotificationName_object(&changed, None) };
 }
 
 /// One pane of a settings window.
