@@ -164,6 +164,17 @@ fn date(ts: i64) -> String {
     chrono::Local.timestamp_opt(ts, 0).single().map(|d| d.format("%a, %-d %b %Y at %H:%M").to_string()).unwrap_or_default()
 }
 
+/// The signature of `account`, set off from what is above it. Without the usual
+/// `-- `, because many programs hide everything below that, quotes included.
+pub fn signature(account: &Account) -> String {
+    if account.signature.is_empty() { String::new() } else { format!("\n\n{}", account.signature) }
+}
+
+/// Start an empty message.
+pub fn blank(account: &Account) -> Draft {
+    Draft { account: account.id.clone(), text: signature(account), ..Draft::default() }
+}
+
 /// Start a reply. `all` keeps the other recipients in Cc.
 pub fn reply(account: &Account, e: &Envelope, body: &Body, all: bool) -> Draft {
     let me = |c: &Contact| c.addr.eq_ignore_ascii_case(&account.email);
@@ -194,7 +205,7 @@ pub fn reply(account: &Account, e: &Envelope, body: &Body, all: bool) -> Draft {
         to: join(&to),
         cc: join(&cc),
         subject: prefixed("Re:", &e.subject),
-        text: format!("\n\nOn {}, {} wrote:\n{quoted}", date(e.date), e.sender()),
+        text: format!("{}\n\nOn {}, {} wrote:\n{quoted}", signature(account), date(e.date), e.sender()),
         in_reply_to: body.message_id.clone(),
         references: body.references.clone(),
         reply_of: Some(e.id),
@@ -205,7 +216,8 @@ pub fn reply(account: &Account, e: &Envelope, body: &Body, all: bool) -> Draft {
 /// Start a forward. Attachments are not carried over.
 pub fn forward(account: &Account, e: &Envelope, body: &Body) -> Draft {
     let mut text = format!(
-        "\n\n---------- Forwarded message ----------\nFrom: {}\nDate: {}\nSubject: {}\nTo: {}\n",
+        "{}\n\n---------- Forwarded message ----------\nFrom: {}\nDate: {}\nSubject: {}\nTo: {}\n",
+        signature(account),
         join(&body.from),
         date(e.date),
         e.subject,
@@ -273,6 +285,28 @@ mod tests {
         Contact { name: String::new(), addr: s.into() }
     }
 
+    fn envelope(subject: &str) -> Envelope {
+        Envelope {
+            id: 5,
+            folder_id: 1,
+            account: "m".into(),
+            uid: 1,
+            uidl: None,
+            gm_msgid: None,
+            date: 0,
+            from_name: "Ana".into(),
+            from_addr: "ana@x.com".into(),
+            to: String::new(),
+            subject: subject.into(),
+            unread: false,
+            flagged: false,
+            answered: false,
+            has_attachments: false,
+            size: 0,
+            thread_key: 0,
+        }
+    }
+
     #[test]
     fn addresses() {
         let m = mailboxes(r#"a@x.com; "Doe, Jane" <jane@x.com>, Bob <bob@x.com>,"#).unwrap();
@@ -309,26 +343,19 @@ mod tests {
     }
 
     #[test]
+    fn signatures() {
+        assert_eq!(blank(&me()).text, "");
+        let a = Account { signature: "Me\nExample Ltd".into(), ..me() };
+        assert_eq!(blank(&a).text, "\n\nMe\nExample Ltd");
+        let e = envelope("Hi");
+        let r = reply(&a, &e, &Body::default(), false);
+        assert!(r.text.starts_with("\n\nMe\nExample Ltd\n\nOn "), "{:?}", r.text);
+        assert!(forward(&a, &e, &Body::default()).text.starts_with("\n\nMe\nExample Ltd\n\n-----"));
+    }
+
+    #[test]
     fn reply_all_leaves_me_out() {
-        let e = Envelope {
-            id: 5,
-            folder_id: 1,
-            account: "m".into(),
-            uid: 1,
-            uidl: None,
-            gm_msgid: None,
-            date: 0,
-            from_name: "Ana".into(),
-            from_addr: "ana@x.com".into(),
-            to: String::new(),
-            subject: "re: plan".into(),
-            unread: false,
-            flagged: false,
-            answered: false,
-            has_attachments: false,
-            size: 0,
-            thread_key: 0,
-        };
+        let e = envelope("re: plan");
         let body = Body {
             from: vec![contact("ana@x.com")],
             to: vec![contact("ME@example.com"), contact("bob@x.com")],

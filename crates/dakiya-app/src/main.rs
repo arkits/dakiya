@@ -6,8 +6,10 @@ mod compose;
 mod drive;
 mod mailbox;
 mod menu;
+mod native;
 mod password;
 mod rt;
+mod settings;
 mod theme;
 mod ui;
 mod web;
@@ -36,12 +38,17 @@ fn main() {
         menu::install(cx);
         // One main window: closing it quits, unless a message is being written.
         cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
+            if cx.windows().iter().all(|w| w.downcast::<settings::SettingsWindow>().is_some()) {
                 cx.quit();
             }
         })
         .detach();
-        let options = window_options("Dakiya", size(px(1180.), px(760.)), size(px(820.), px(480.)), cx);
+        if let Ok(mail) = &mail {
+            cx.set_global(settings::AppMail(mail.clone()));
+        }
+        // Transparent only where the sidebar is. See [`native::Sidebar`].
+        let mut options = window_options("Dakiya", size(px(1180.), px(760.)), size(px(820.), px(480.)), cx);
+        options.window_background = WindowBackgroundAppearance::Transparent;
         cx.open_window(options, move |window, cx| cx.new(|cx| mailbox::Root::new(mail, window, cx))).expect("opening the main window");
         #[cfg(feature = "drive")]
         return drive::start(cx);
@@ -60,11 +67,23 @@ pub fn window_options(title: &'static str, size: Size<Pixels>, min: Size<Pixels>
         }),
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size, cx))),
         window_min_size: Some(min),
-        window_background: WindowBackgroundAppearance::Blurred,
         app_id: Some("dev.dakiya.Dakiya".into()),
         ..Default::default()
     };
     #[cfg(feature = "drive")]
     let options = drive::offscreen(options, size);
     options
+}
+
+/// A settings window is as large as its contents, with a normal title bar.
+pub fn settings_window_options(size: Size<Pixels>, cx: &App) -> WindowOptions {
+    WindowOptions {
+        titlebar: Some(TitlebarOptions { title: Some("Settings".into()), appears_transparent: false, traffic_light_position: None }),
+        window_min_size: None,
+        // It shows itself once it is complete.
+        show: false,
+        is_resizable: false,
+        is_minimizable: false,
+        ..window_options("Settings", size, size, cx)
+    }
 }

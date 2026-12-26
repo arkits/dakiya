@@ -17,6 +17,9 @@ use crate::ui;
 /// Height of the strip that holds the window buttons and the toolbars.
 const TOP: f32 = 52.;
 const ROW: f32 = 56.;
+pub const SIDEBAR: f32 = 216.;
+/// Room for the window buttons.
+const LIGHTS: f32 = 84.;
 
 impl Render for Root {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -103,7 +106,7 @@ impl Mailbox {
         }
         for (i, a) in self.accounts.iter().enumerate() {
             let offline = self.offline.get(&a.id).cloned();
-            let account = a.clone();
+            let id = a.id.clone();
             rows.push(
                 div()
                     .id(("account", i))
@@ -121,7 +124,7 @@ impl Mailbox {
                     .cursor_pointer()
                     .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(p.dim)
+                    .text_color(p.muted)
                     .hover(move |s| s.bg(p.hover))
                     .child(div().flex_1().min_w_0().truncate().child(SharedString::from(a.email.clone())))
                     .map(|d| match offline {
@@ -129,10 +132,10 @@ impl Mailbox {
                         None => d.child(div().flex_none().invisible().group_hover("account", |s| s.visible()).child(icon(
                             Icons::gear(),
                             12.,
-                            p.dim,
+                            p.muted,
                         ))),
                     })
-                    .on_click(cx.listener(move |this, _, window, cx| this.open_form(Some(account.clone()), window, cx)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_account(&id, cx)))
                     .into_any_element(),
             );
             for f in self.folders.iter().filter(|f| f.account == a.id && f.role != Role::Category) {
@@ -148,48 +151,39 @@ impl Mailbox {
                 );
             }
         }
+        // No background and no border: both come from the system's sidebar below.
         div()
-            .w(px(216.))
+            .w(px(SIDEBAR))
             .flex_none()
             .h_full()
             .flex()
             .flex_col()
-            .bg(p.sidebar)
-            .border_r_1()
-            .border_color(p.line)
-            .child(
-                div().h(px(TOP)).flex_none().flex().items_center().justify_end().pr(px(10.)).child(
-                    tool("new-message", Icons::plus(), "New message (c)", p.muted, p)
-                        .on_click(cx.listener(|this, _, window, cx| this.new_message(window, cx))),
-                ),
-            )
-            .child(div().id("folders").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(px(1.)).pb(px(12.)).children(rows))
             .child(
                 div()
+                    .h(px(TOP))
                     .flex_none()
-                    .h(px(38.))
-                    .pl(px(16.))
-                    .pr(px(8.))
                     .flex()
                     .items_center()
-                    .text_size(px(11.5))
-                    .text_color(p.dim)
+                    .justify_end()
+                    .gap(px(2.))
+                    .pr(px(10.))
+                    .child(self.sidebar_button(cx))
                     .child(
-                        div()
-                            .id("storage")
-                            .flex_1()
-                            .child(format!("{} on this Mac", ui::size(self.disk_bytes)))
-                            .tooltip(tooltip("Your mail stays on the server. Headers and recently opened messages are kept here.")),
-                    )
-                    .child(
-                        tool("add-account", Icons::person(), "Add account", p.dim, p)
-                            .on_click(cx.listener(|this, _, window, cx| this.open_form(None, window, cx))),
+                        tool("new-message", Icons::plus(), "New message (c)", p.muted, p)
+                            .on_click(cx.listener(|this, _, _, cx| this.new_message(cx))),
                     ),
             )
+            .child(div().id("folders").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(px(1.)).pb(px(12.)).children(rows))
+    }
+
+    fn sidebar_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let p = cx.palette();
+        let label = if self.settings.show_sidebar { "Hide sidebar (⌃⌘S)" } else { "Show sidebar (⌃⌘S)" };
+        tool("sidebar", Icons::view_vertical(), label, p.muted, p).on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)))
     }
 
     /// Like Gmail, count only what is in Primary.
-    fn inbox_unread(&self, inbox: &Folder) -> u32 {
+    pub(super) fn inbox_unread(&self, inbox: &Folder) -> u32 {
         narrowed(&self.folders, inbox, PRIMARY).map_or(0, |f| f.unread)
     }
 
@@ -364,6 +358,7 @@ impl Mailbox {
                     .flex()
                     .items_center()
                     .gap(px(8.))
+                    .when(!self.settings.show_sidebar, |d| d.pl(px(LIGHTS)).child(self.sidebar_button(cx)))
                     .child(div().min_w_0().truncate().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(title))
                     .child(div().flex_1().whitespace_nowrap().text_size(px(12.)).text_color(p.dim).child(detail))
                     .child(
@@ -564,7 +559,7 @@ impl Mailbox {
                 match content {
                     Content::None => div().text_color(p.dim).child("This message has no text.").into_any_element(),
                     Content::Text(text) => {
-                        let text = MarkdownElement::new(text.clone()).style(reading_style(p));
+                        let text = MarkdownElement::new(text.clone()).style(reading_style(p, self.settings.text_size));
                         div().text_size(px(14.)).child(text).into_any_element()
                     }
                     Content::Web { page, images, .. } => {
@@ -616,6 +611,7 @@ impl Mailbox {
         // Sizes are as transferred.
         let size = |a: &AttachmentInfo| if a.encoding.eq_ignore_ascii_case("base64") { a.size * 3 / 4 } else { a.size };
         let files: Vec<_> = body.files().map(|(i, a)| (i, a.name.clone(), size(a))).collect();
+        let folder = self.attachments_folder();
         (!files.is_empty()).then(|| {
             div().flex().flex_wrap().gap(px(6.)).children(files.into_iter().map(|(i, name, size)| {
                 div()
@@ -632,7 +628,7 @@ impl Mailbox {
                     .text_size(px(12.5))
                     .cursor_pointer()
                     .hover(move |s| s.bg(p.hover))
-                    .tooltip(tooltip("Save to Downloads"))
+                    .tooltip(tooltip(format!("Save to {folder}")))
                     .child(icon(Icons::download(), 13., p.muted))
                     .child(div().min_w_0().truncate().child(SharedString::from(name)))
                     .child(div().flex_none().text_color(p.dim).child(ui::size(size)))
@@ -642,7 +638,8 @@ impl Mailbox {
     }
 }
 
-fn reading_style(p: Palette) -> MarkdownStyle {
+/// `text_size` is in percent.
+fn reading_style(p: Palette, text_size: u16) -> MarkdownStyle {
     let mut style = MarkdownStyle::new()
         .soft_break_as_hard_break(true)
         .link_color(p.accent)
@@ -653,6 +650,10 @@ fn reading_style(p: Palette) -> MarkdownStyle {
         .code_font("Menlo");
     style.body.size = 0.9375;
     style.code.size = 0.8125;
+    let MarkdownStyle { body, h1, h2, h3, h4, h5, h6, code, .. } = &mut style;
+    for text in [body, h1, h2, h3, h4, h5, h6, code] {
+        text.size *= f32::from(text_size) / 100.;
+    }
     style
 }
 
@@ -673,15 +674,15 @@ impl Render for Mailbox {
             .text_color(p.text)
             .on_action(cx.listener(|_, _: &CloseWindow, window, _| window.remove_window()))
             .on_action(|_: &Minimize, window, _| window.minimize_window())
-            .on_action(|_: &Zoom, window, _| window.zoom_window())
-            .on_action(cx.listener(|this, _: &AddAccount, window, cx| this.open_form(None, window, cx)));
+            .on_action(|_: &Zoom, window, _| window.zoom_window());
 
         // Nothing else to show without an account.
         if self.accounts.is_empty() {
-            return root.bg(p.list).items_center().justify_center().py(px(40.)).children(self.form.as_ref().map(|(f, _)| f.clone()));
+            return root.bg(p.list).items_center().justify_center().py(px(40.)).children(self.welcome.clone());
         }
 
-        root.on_action(cx.listener(|this, _: &NewMessage, window, cx| this.new_message(window, cx)))
+        root.on_action(cx.listener(|this, _: &NewMessage, _, cx| this.new_message(cx)))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
             .on_action(cx.listener(|this, _: &Refresh, _, cx| this.refresh(cx)))
             .on_action(cx.listener(|this, _: &Search, window, cx| this.focus_search(window, cx)))
             .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.step(1, cx)))
@@ -699,20 +700,8 @@ impl Render for Mailbox {
             .on_action(cx.listener(|this, _: &Copy, _, cx| this.copy(cx)))
             .on_action(cx.listener(|this, _: &SelectAll, _, _| this.select_all()))
             .on_action(cx.listener(|this, _: &Back, window, cx| this.back(window, cx)))
-            .child(self.sidebar(cx))
+            .when(self.settings.show_sidebar, |d| d.child(self.sidebar(cx)))
             .child(self.list_pane(list_width, cx))
             .child(self.reader_pane(cx))
-            .children(self.form.as_ref().map(|(form, _)| {
-                div()
-                    .absolute()
-                    .inset_0()
-                    .occlude()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .py(px(40.))
-                    .bg(gpui::black().opacity(0.35))
-                    .child(form.clone())
-            }))
     }
 }

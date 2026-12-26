@@ -7,12 +7,11 @@ mod view;
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
 use dakiya_core::html::{WebPage, WebTheme, web_page};
-use dakiya_core::{Account, Body, CATEGORIES, Draft, Envelope, Event, Folder, Mail, Role};
+use dakiya_core::{Account, Body, CATEGORIES, Envelope, Event, Folder, Mail, Role, Settings};
 use gpui::prelude::*;
 use gpui::{
     App, ClipboardItem, Context, Entity, FocusHandle, Focusable, ScrollHandle, ScrollStrategy, SharedString, Subscription, Task,
@@ -23,10 +22,12 @@ use gpuikit::markdown::Markdown;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::task::AbortHandle;
 
-use crate::account_form::{AccountForm, FormEvent};
+use crate::account_form::AccountForm;
+use crate::native::Sidebar;
+use crate::settings::Target;
 use crate::theme::PaletteExt;
 use crate::web::WebPane;
-use crate::{compose, rt, theme};
+use crate::{compose, native, rt, settings, theme};
 
 /// More than the default header limit of a few accounts together. A row is a
 /// few hundred bytes, and only visible ones are laid out.
@@ -103,6 +104,9 @@ struct Search {
 
 pub struct Mailbox {
     mail: Mail,
+    settings: Settings,
+    /// Drawn by the system, below our own drawing.
+    sidebar: Option<Sidebar>,
     accounts: Vec<Account>,
     folders: Vec<Folder>,
     view: View,
@@ -125,9 +129,10 @@ pub struct Mailbox {
     search: Option<Search>,
     offline: HashMap<String, SharedString>,
     watchers: HashMap<String, AbortHandle>,
-    form: Option<(Entity<AccountForm>, Subscription)>,
+    /// To add the first account.
+    welcome: Option<Entity<AccountForm>>,
     notice: Option<(SharedString, Task<()>)>,
-    disk_bytes: u64,
+    badge: Option<u32>,
     reloading: bool,
     reload_again: bool,
     list_scroll: UniformListScrollHandle,
@@ -184,14 +189,14 @@ impl Mailbox {
         ];
 
         let mut events = mail.subscribe();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             loop {
                 let event = match events.recv().await {
                     Ok(e) => Some(e),
                     Err(RecvError::Lagged(_)) => None,
                     Err(RecvError::Closed) => return,
                 };
-                if this.update(cx, |this, cx| this.on_event(event, cx)).is_err() {
+                if this.update_in(cx, |this, window, cx| this.on_event(event, window, cx)).is_err() {
                     return;
                 }
             }
@@ -200,7 +205,12 @@ impl Mailbox {
 
         let accounts = mail.accounts();
         let folders = mail.folders(None).unwrap_or_default();
+        let settings = mail.settings();
+        let sidebar = Sidebar::new(window, view::SIDEBAR.into());
+        sidebar.iter().for_each(|s| s.show(settings.show_sidebar));
         let mut this = Self {
+            settings,
+            sidebar,
             view: View::AllInboxes,
             tab: PRIMARY,
             folders,
@@ -217,9 +227,9 @@ impl Mailbox {
             search: None,
             offline: HashMap::new(),
             watchers: HashMap::new(),
-            form: None,
+            welcome: None,
             notice: None,
-            disk_bytes: 0,
+            badge: None,
             reloading: false,
             reload_again: false,
             list_scroll: UniformListScrollHandle::new(),
@@ -235,7 +245,7 @@ impl Mailbox {
         }
         this.accounts = accounts;
         if this.accounts.is_empty() {
-            this.open_form(None, window, cx);
+            this.welcome(window, cx);
         }
         this.reload(cx);
         this
@@ -249,8 +259,10 @@ impl Mailbox {
         }
     }
 
-    fn on_event(&mut self, event: Option<Event>, cx: &mut Context<Self>) {
+    fn on_event(&mut self, event: Option<Event>, window: &mut Window, cx: &mut Context<Self>) {
         match event {
+            Some(Event::Account { account }) => self.account_changed(&account, window, cx),
+            Some(Event::Settings) => self.settings_changed(cx),
             Some(Event::Offline { account, error }) => {
                 tracing::info!(account, "offline: {error}");
                 self.offline.insert(account, error.into());
@@ -331,20 +343,20 @@ impl Mailbox {
                 // Hits that were moved are gone; the others may have new flags.
                 let hits: HashMap<i64, Option<Envelope>> = hits.into_iter().map(|id| (id, mail.envelope(id).ok())).collect();
                 let selected = selected.and_then(|id| mail.envelope(id).ok());
-                Ok((folders, list, hits, selected, mail.storage()?.disk_bytes))
+                Ok((folders, list, hits, selected))
             })
             .await;
             this.update(cx, |this, cx| {
                 this.reloading = false;
                 match loaded {
-                    Ok((folders, list, mut hits, selected, disk_bytes)) => {
+                    Ok((folders, list, mut hits, selected)) => {
                         this.folders = folders;
+                        this.update_badge();
                         // Its last message may just have left.
                         if this.tab != PRIMARY && !this.tabs().contains(&this.tab) {
                             this.tab = PRIMARY;
                             this.reload_again = true;
                         }
-                        this.disk_bytes = disk_bytes;
                         if this.view == view && this.tab == tab {
                             this.list = list;
                             this.list.retain(|e| !this.leaving.contains(&e.id));
@@ -498,7 +510,8 @@ impl Mailbox {
         if self.selected.as_ref().is_some_and(|s| s.id == e.id) && !matches!(self.reader, Reader::Failed(_)) {
             return;
         }
-        let (id, unread, mail, theme) = (e.id, e.unread, self.mail.clone(), web_theme(cx));
+        let (id, unread, mail, theme) = (e.id, e.unread && self.settings.mark_read, self.mail.clone(), web_theme(cx));
+        let images = self.wants_images(&e);
         self.selected = Some(e);
         self.reader = Reader::Loading;
         self.reader_scroll.set_offset(Default::default());
@@ -509,7 +522,7 @@ impl Mailbox {
             let fetch = mail.clone();
             let result = rt::io(async move {
                 let (_, body) = fetch.body(id).await?;
-                let page = body.html.as_ref().map(|html| web_page(html, false, &theme));
+                let page = body.html.as_ref().map(|html| web_page(html, images, &theme));
                 let text = body.render();
                 let text = (page.is_none() && !text.is_empty()).then(|| text.to_markdown());
                 anyhow::Ok((body, page, text))
@@ -520,7 +533,7 @@ impl Mailbox {
                 this.reader = match result {
                     Ok((body, page, text)) => {
                         let content = match (page, text) {
-                            (Some(page), _) => Content::Web { page, images: false, placed: false },
+                            (Some(page), _) => Content::Web { page, images, placed: false },
                             (None, Some(t)) => Content::Text(cx.new(|cx| Markdown::new(t, cx))),
                             (None, None) => Content::None,
                         };
@@ -558,6 +571,12 @@ impl Mailbox {
         .detach();
     }
 
+    /// Whether to load images without being asked. Not for junk, whose senders
+    /// would learn that the address is in use.
+    fn wants_images(&self, e: &Envelope) -> bool {
+        self.settings.load_images && self.folder(e.folder_id).is_none_or(|f| f.role != Role::Junk)
+    }
+
     fn load_images(&mut self, cx: &mut Context<Self>) {
         if let Reader::Ready { content: Content::Web { page, images: false, .. }, .. } = &self.reader
             && page.remote_images > 0
@@ -568,7 +587,6 @@ impl Mailbox {
 
     /// Bring the web view in line with the reader.
     fn update_web(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let covered = self.form.is_some();
         let (Reader::Ready { content: Content::Web { page, placed, .. }, .. }, Some(e)) = (&mut self.reader, &self.selected) else {
             return self.web.iter().for_each(|w| w.hide());
         };
@@ -584,16 +602,13 @@ impl Mailbox {
         }
         let Some(web) = &self.web else { return };
         if !std::mem::replace(placed, true) {
-            web.load(e.id, page, cx.palette().page);
-        }
-        if covered {
-            web.hide();
+            web.load(e.id, page, cx.palette().page, self.settings.text_size);
         }
     }
 
-    /// The web view, if a message is in it and nothing covers it.
+    /// The web view, if a message is in it.
     fn page(&self) -> Option<&Rc<WebPane>> {
-        let shown = self.form.is_none() && matches!(self.reader, Reader::Ready { content: Content::Web { .. }, .. });
+        let shown = matches!(self.reader, Reader::Ready { content: Content::Web { .. }, .. });
         self.web.as_ref().filter(|_| shown)
     }
 
@@ -672,18 +687,19 @@ impl Mailbox {
 
     fn save_attachment(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(e) = &self.selected else { return };
-        let (mail, id) = (self.mail.clone(), e.id);
+        let (mail, id, dir) = (self.mail.clone(), e.id, self.settings.attachments_dir());
         self.say("Downloading…", cx);
         cx.spawn(async move |this, cx| {
             let result = rt::io(async move {
-                let home = std::env::var_os("HOME").ok_or_else(|| anyhow::anyhow!("no home folder"))?;
-                mail.save_attachment(id, index, &PathBuf::from(home).join("Downloads")).await
+                let dir = dir?;
+                std::fs::create_dir_all(&dir)?;
+                mail.save_attachment(id, index, &dir).await
             })
             .await;
             this.update(cx, |this, cx| match result {
                 Ok(path) => {
                     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    this.say(format!("Saved {name} to Downloads"), cx);
+                    this.say(format!("Saved {name} to {}", this.attachments_folder()), cx);
                     cx.reveal_path(&path);
                 }
                 Err(e) => this.say(format!("Could not save the attachment: {e:#}"), cx),
@@ -691,6 +707,12 @@ impl Mailbox {
             .ok();
         })
         .detach();
+    }
+
+    /// Name of the folder that attachments go to.
+    fn attachments_folder(&self) -> String {
+        let dir = self.settings.attachments_dir().ok();
+        dir.as_deref().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Downloads".into())
     }
 
     /// Open the sender's HTML in the browser, with images if they are loaded here.
@@ -727,14 +749,14 @@ impl Mailbox {
 
     // Writing ----------------------------------------------------------------
 
-    fn new_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn new_message(&mut self, cx: &mut Context<Self>) {
         let account = match self.view {
             View::Folder(id) => self.folder(id).map(|f| f.account.clone()),
             View::AllInboxes => None,
         };
-        match account.or_else(|| self.accounts.first().map(|a| a.id.clone())) {
-            Some(account) => compose::open(self.mail.clone(), Draft { account, ..Default::default() }, cx),
-            None => self.open_form(None, window, cx),
+        match self.mail.compose(account.as_deref()) {
+            Ok(draft) => compose::open(self.mail.clone(), draft, cx),
+            Err(e) => self.say(format!("{e:#}"), cx),
         }
     }
 
@@ -835,46 +857,73 @@ impl Mailbox {
         self.leave_search(cx);
     }
 
-    // Accounts ---------------------------------------------------------------
+    // Accounts and settings ---------------------------------------------------
 
-    fn open_form(&mut self, account: Option<Account>, window: &mut Window, cx: &mut Context<Self>) {
+    /// Ask for the first account. There is nothing else to show.
+    fn welcome(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mail = self.mail.clone();
-        let form = cx.new(|cx| AccountForm::new(mail, account, window, cx));
-        let subscription = cx.subscribe_in(&form, window, |this, _, e: &FormEvent, window, cx| {
-            if let FormEvent::TabsChanged(id) = e {
-                this.accounts = this.mail.accounts();
-                // Starts with a sync, which makes the tabs.
-                return this.watch(id);
-            }
-            this.form = None;
-            window.focus(&this.focus, cx);
-            match e {
-                FormEvent::Cancelled | FormEvent::TabsChanged(_) => {}
-                FormEvent::SignedIn(id) => {
-                    this.offline.remove(id);
-                    this.accounts = this.mail.accounts();
-                    this.watch(id);
-                }
-                FormEvent::Removed(id) => {
-                    if let Some(w) = this.watchers.remove(id) {
-                        w.abort();
-                    }
-                    this.offline.remove(id);
-                    this.accounts = this.mail.accounts();
-                    this.view = View::AllInboxes;
-                    this.list.clear();
-                    this.leave_search(cx);
-                    this.deselect();
-                    if this.accounts.is_empty() {
-                        this.open_form(None, window, cx);
-                    }
-                }
-            }
-            this.reload(cx);
-            cx.notify();
-        });
-        self.form = Some((form, subscription));
+        self.welcome = Some(cx.new(|cx| AccountForm::new(mail, None, true, window, cx)));
         cx.notify();
+    }
+
+    fn account_changed(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.accounts = self.mail.accounts();
+        self.offline.remove(id);
+        if self.accounts.iter().any(|a| a.id == id) {
+            if self.welcome.take().is_some() {
+                window.focus(&self.focus, cx);
+            }
+            // Starts with a sync, which also makes the inbox tabs.
+            self.watch(id);
+        } else {
+            if let Some(w) = self.watchers.remove(id) {
+                w.abort();
+            }
+            self.view = View::AllInboxes;
+            self.list.clear();
+            self.leave_search(cx);
+            self.deselect();
+            if self.accounts.is_empty() {
+                self.welcome(window, cx);
+            }
+        }
+        self.reload(cx);
+        cx.notify();
+    }
+
+    fn settings_changed(&mut self, cx: &mut Context<Self>) {
+        let old = std::mem::replace(&mut self.settings, self.mail.settings());
+        self.accounts = self.mail.accounts();
+        self.sidebar.iter().for_each(|s| s.show(self.settings.show_sidebar));
+        self.update_badge();
+        if let (Reader::Ready { content: Content::Web { images, .. }, .. }, Some(e)) = (&self.reader, &self.selected) {
+            let current = *images;
+            let images = if old.load_images == self.settings.load_images { current } else { self.wants_images(e) };
+            if images != current || old.text_size != self.settings.text_size {
+                self.rebuild_page(images, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn update_badge(&mut self) {
+        let unread = self.folders.iter().filter(|f| f.role == Role::Inbox).map(|f| self.inbox_unread(f)).sum();
+        let badge = if self.settings.dock_badge { unread } else { 0 };
+        if self.badge.replace(badge) != Some(badge) {
+            native::dock_badge(badge);
+        }
+    }
+
+    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        if let Err(e) = self.mail.change_settings(|s| s.show_sidebar = !s.show_sidebar) {
+            self.say(format!("{e:#}"), cx);
+        }
+    }
+
+    /// Settings of one account.
+    fn open_account(&self, id: &str, cx: &mut Context<Self>) {
+        let target = Target::Account(id.to_owned());
+        cx.defer(move |cx| settings::open(target, cx));
     }
 }
 

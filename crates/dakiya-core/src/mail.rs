@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
 
-use crate::config::{self, Account, Auth, Config, OAuthClient, Protocol, Provider};
+use crate::config::{self, Account, Auth, Config, OAuthClient, Protocol, Provider, Settings, Storage};
 use crate::imap::{Credential, Imap};
 use crate::mime::{self, AttachmentInfo, Body};
 use crate::net::Rejected;
@@ -49,6 +49,13 @@ pub enum Event {
     Online {
         account: String,
     },
+    /// An account was added, signed in to again, removed, or has other tabs.
+    /// [`Mail::watch`] it from the start.
+    Account {
+        account: String,
+    },
+    /// Something in [`Config`] changed that needs no new connection.
+    Settings,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -118,7 +125,7 @@ impl Mail {
     pub fn open_at(home: &Path) -> Result<Self> {
         let config = Config::load(home)?;
         std::fs::create_dir_all(home).with_context(|| format!("creating {}", home.display()))?;
-        let store = Store::open(&home.join("mail.db"), config.storage.body_cache_mb.max(1) * 1_000_000)?;
+        let store = Store::open(&home.join("mail.db"), body_limit(&config.storage))?;
         let secrets = Secrets::open(home);
         let inner = Inner {
             home: home.into(),
@@ -168,7 +175,45 @@ impl Mail {
         Ok(r)
     }
 
+    pub fn settings(&self) -> Settings {
+        self.inner.config.read().unwrap().settings.clone()
+    }
+
+    pub fn change_settings(&self, change: impl FnOnce(&mut Settings)) -> Result<()> {
+        self.update_config(|c| {
+            change(&mut c.settings);
+            Ok(())
+        })?;
+        self.emit(Event::Settings);
+        Ok(())
+    }
+
+    /// Change what may be kept on disk, and drop what is over the new limits.
+    pub fn change_storage(&self, change: impl FnOnce(&mut Storage)) -> Result<()> {
+        let storage = self.update_config(|c| {
+            change(&mut c.storage);
+            Ok(c.storage.clone())
+        })?;
+        self.inner.store.set_body_limit(body_limit(&storage))?;
+        self.prune()?;
+        self.emit(Event::Settings);
+        Ok(())
+    }
+
     // Accounts ---------------------------------------------------------------
+
+    /// Change the name and signature that an account writes with.
+    pub fn set_identity(&self, id: &str, name: &str, signature: &str) -> Result<()> {
+        let id = self.account(id)?.id;
+        self.update_config(|c| {
+            for a in c.accounts.iter_mut().filter(|a| a.id == id) {
+                (a.name, a.signature) = (name.trim().into(), signature.trim_end().into());
+            }
+            Ok(())
+        })?;
+        self.emit(Event::Settings);
+        Ok(())
+    }
 
     pub fn set_oauth_client(&self, provider: Provider, client: OAuthClient) -> Result<()> {
         self.update_config(|c| {
@@ -190,7 +235,9 @@ impl Mail {
         self.update_config(|c| {
             c.accounts.iter_mut().filter(|a| a.id == id).for_each(|a| a.tabs = Some(tabs.clone()));
             Ok(())
-        })
+        })?;
+        self.emit(Event::Account { account: id });
+        Ok(())
     }
 
     pub fn has_oauth_client(&self, provider: Provider) -> bool {
@@ -217,6 +264,7 @@ impl Mail {
         self.verify(&account).await?;
         self.update_config(|c| c.add(account.clone()))?;
         forget.2 = false;
+        self.emit(Event::Account { account: account.id.clone() });
         Ok(())
     }
 
@@ -225,7 +273,9 @@ impl Mail {
         let account = self.account(id)?;
         self.sign_in(&account, password, open_browser).await?;
         self.inner.pools.lock().unwrap().remove(&account.id);
-        self.verify(&account).await
+        self.verify(&account).await?;
+        self.emit(Event::Account { account: account.id });
+        Ok(())
     }
 
     async fn sign_in(&self, account: &Account, password: Option<&str>, open_browser: impl FnOnce(&str)) -> Result<()> {
@@ -255,12 +305,15 @@ impl Mail {
         let account = self.account(id)?;
         self.update_config(|c| {
             c.accounts.retain(|a| a.id != account.id);
+            c.settings.default_account.take_if(|id| *id == account.id);
             Ok(())
         })?;
         self.inner.pools.lock().unwrap().remove(&account.id);
         self.inner.tokens.forget(&account.id);
-        self.inner.secrets.forget(&account.id)?;
-        self.inner.store.forget_account(&account.id)
+        let forgotten = self.inner.secrets.forget(&account.id).and_then(|()| self.inner.store.forget_account(&account.id));
+        // It is gone from the configuration in any case.
+        self.emit(Event::Account { account: account.id });
+        forgotten
     }
 
     async fn credential(&self, account: &Account) -> Result<Credential> {
@@ -984,6 +1037,17 @@ impl Mail {
 
     // Sending ----------------------------------------------------------------
 
+    /// An empty message from `account`, or else from the usual one.
+    pub fn compose(&self, account: Option<&str>) -> Result<Draft> {
+        let config = self.config();
+        let usual = config.settings.default_account.as_deref().and_then(|id| config.account(id).ok());
+        let account = match account {
+            Some(id) => config.account(id)?,
+            None => usual.or(config.accounts.first()).context("add an account first")?,
+        };
+        Ok(send::blank(account))
+    }
+
     pub async fn reply(&self, id: i64, all: bool) -> Result<Draft> {
         let (e, body) = self.body(id).await?;
         Ok(send::reply(&self.account(&e.account)?, &e, &body, all))
@@ -1059,6 +1123,10 @@ impl Mail {
         std::fs::remove_file(self.inner.home.join("original.html")).ok();
         self.inner.store.clear_bodies()
     }
+}
+
+fn body_limit(storage: &Storage) -> u64 {
+    storage.body_cache_mb.max(1) * 1_000_000
 }
 
 fn write_private(path: &Path, data: &[u8]) -> Result<()> {

@@ -431,7 +431,7 @@ async fn run(cli: Cli) -> Result<()> {
                     _ => bail!("several accounts: choose one with --from"),
                 },
             };
-            send(&mail, Draft { account: account.id, to, subject, ..Draft::default() }, compose).await
+            send(&mail, Draft { to, subject, ..mail.compose(Some(&account.id))? }, compose).await
         }
         Command::Reply { id, all, compose } => send(&mail, mail.reply(id, all).await?, compose).await,
         Command::Forward { id, to, compose } => {

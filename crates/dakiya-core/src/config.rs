@@ -8,10 +8,56 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub settings: Settings,
     pub storage: Storage,
     pub oauth: OAuthClients,
     #[serde(rename = "account")]
     pub accounts: Vec<Account>,
+}
+
+/// What the Settings window offers, apart from accounts and storage.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// Load images from the network when a message is opened, which tells the
+    /// sender. Never done in Junk.
+    pub load_images: bool,
+    pub mark_read: bool,
+    /// Size of message text, in percent.
+    pub text_size: u16,
+    /// Unread messages on the Dock icon.
+    pub dock_badge: bool,
+    pub show_sidebar: bool,
+    /// Account that new messages are from. Unset means the first one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_account: Option<String>,
+    /// Where attachments are saved. Unset means Downloads.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attachments: Option<PathBuf>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            load_images: true,
+            mark_read: true,
+            text_size: 100,
+            dock_badge: true,
+            show_sidebar: true,
+            default_account: None,
+            attachments: None,
+        }
+    }
+}
+
+impl Settings {
+    /// Where attachments go.
+    pub fn attachments_dir(&self) -> Result<PathBuf> {
+        match &self.attachments {
+            Some(dir) => Ok(dir.clone()),
+            None => Ok(directories::BaseDirs::new().context("no home directory")?.home_dir().join("Downloads")),
+        }
+    }
 }
 
 /// Limits on what is kept on disk.
@@ -118,6 +164,9 @@ pub struct Account {
     pub email: String,
     #[serde(default)]
     pub name: String,
+    /// Put below new messages, replies and forwards.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub signature: String,
     pub provider: Provider,
     pub auth: Auth,
     /// Login name, when it isn't the email address.
@@ -139,6 +188,7 @@ impl Account {
             id: id.into(),
             email: email.into(),
             name: name.into(),
+            signature: String::new(),
             provider,
             auth,
             username: None,
@@ -274,6 +324,22 @@ mod tests {
         assert_eq!(back.account("m").unwrap().incoming.host, "pop.migadu.com");
         assert!(back.account("o").unwrap().smtp.is_none());
         assert!(c.add(Account::outlook("o", "b@outlook.com", "")).is_err());
+    }
+
+    #[test]
+    fn settings_have_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        // As written before there were any settings.
+        std::fs::write(Config::path(dir.path()), "[storage]\nbody_cache_mb = 50\n").unwrap();
+        let mut c = Config::load(dir.path()).unwrap();
+        assert_eq!((c.storage.body_cache_mb, &c.settings), (50, &Settings::default()));
+        assert!(c.settings.load_images);
+        c.settings.load_images = false;
+        c.settings.attachments = Some("/tmp/x".into());
+        c.save(dir.path()).unwrap();
+        let back = Config::load(dir.path()).unwrap().settings;
+        assert_eq!(back, c.settings);
+        assert_eq!(back.attachments_dir().unwrap(), PathBuf::from("/tmp/x"));
     }
 
     #[test]

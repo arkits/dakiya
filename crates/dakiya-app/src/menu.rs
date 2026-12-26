@@ -3,6 +3,8 @@
 use gpui::{App, KeyBinding, Menu, MenuItem, actions};
 use gpuikit::input::bindings::{Copy, Cut, Paste, Redo, SelectAll, Undo};
 
+use crate::settings::{self, Target};
+
 actions!(
     dakiya,
     [
@@ -14,7 +16,9 @@ actions!(
         Zoom,
         CloseWindow,
         NewMessage,
+        OpenSettings,
         AddAccount,
+        ToggleSidebar,
         Refresh,
         Search,
         SelectNext,
@@ -53,6 +57,7 @@ pub fn install(cx: &mut App) {
         KeyBinding::new("alt-cmd-h", HideOthers, None),
         KeyBinding::new("cmd-m", Minimize, None),
         KeyBinding::new("cmd-w", CloseWindow, None),
+        KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("cmd-n", NewMessage, None),
         KeyBinding::new("cmd-f", Search, Some(MAILBOX)),
         KeyBinding::new("cmd-r", Reply, Some(MAILBOX)),
@@ -61,6 +66,7 @@ pub fn install(cx: &mut App) {
         KeyBinding::new("cmd-shift-n", Refresh, Some(MAILBOX)),
         KeyBinding::new("cmd-shift-u", ToggleRead, Some(MAILBOX)),
         KeyBinding::new("cmd-shift-l", ToggleStar, Some(MAILBOX)),
+        KeyBinding::new("ctrl-cmd-s", ToggleSidebar, Some(MAILBOX)),
         KeyBinding::new("ctrl-cmd-a", Archive, Some(MAILBOX)),
         KeyBinding::new("cmd-c", Copy, Some(KEYS)),
         KeyBinding::new("cmd-a", SelectAll, Some(KEYS)),
@@ -97,12 +103,15 @@ pub fn install(cx: &mut App) {
         KeyBinding::new("cmd-shift-a", AttachFiles, Some(COMPOSE)),
     ]);
     cx.on_action(|_: &Quit, cx| crate::compose::quit(cx));
+    cx.on_action(|_: &OpenSettings, cx| settings::open(Target::LastPane, cx));
+    cx.on_action(|_: &AddAccount, cx| settings::open(Target::NewAccount, cx));
     cx.on_action(|_: &Hide, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
 
     cx.set_menus([
         Menu::new("Dakiya").items([
+            MenuItem::action("Settings…", OpenSettings),
             MenuItem::action("Add Account…", AddAccount),
             MenuItem::separator(),
             MenuItem::action("Hide Dakiya", Hide),
@@ -128,6 +137,7 @@ pub fn install(cx: &mut App) {
             MenuItem::separator(),
             MenuItem::action("Search Mail", Search),
         ]),
+        Menu::new("View").items([MenuItem::action("Show or Hide Sidebar", ToggleSidebar)]),
         Menu::new("Message").items([
             MenuItem::action("Send", SendMessage),
             MenuItem::action("Attach Files…", AttachFiles),

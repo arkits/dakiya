@@ -31,7 +31,8 @@ Certificates > + > Apple Development. `bundle.sh` uses it from then on.
 
 ## Accounts
 
-Add accounts in the app, or with `dakiya account add`.
+Add accounts under Settings > Accounts (`cmd-,`), or with `dakiya account add`. Each
+account can have a signature.
 
 ### Migadu, or any other host
 
@@ -65,7 +66,7 @@ register your own copy once:
 
 The inbox has Gmail's tabs: *Primary*, *Promotions*, *Social*, *Updates* and
 *Forums*, as far as there is mail in them, and *All*. Gmail doesn't tell other programs which
-tabs you turned off, so click the account's name in the sidebar to choose them, or
+tabs you turned off, so choose them in Settings > Accounts, or
 use `dakiya account tabs gmail promotions updates`. Mail of the others is in *Primary*.
 On the command line tabs work like folders: `dakiya list --folder promotions`.
 
@@ -98,9 +99,11 @@ To build the client IDs in, set `DAKIYA_GOOGLE_CLIENT_ID`,
 | `e` | archive |
 | `#` or delete | move to Trash |
 | `u` `s` | read or unread, star |
-| `i` | load remote images |
+| `i` | load remote images, if they are off |
 | `/` | search, `esc` to leave |
 | `cmd-enter` | send |
+| `ctrl-cmd-s` | show or hide the sidebar |
+| `cmd-,` | settings |
 
 Search understands `from:`, `to:`, `subject:`, `after:2026-01-31`, `before:`,
 `is:unread`, `is:starred`, `has:attachment` and quoted phrases. Gmail accounts take
@@ -122,23 +125,21 @@ Every command takes `--json`.
 
 ## Storage
 
-Everything is in `~/Library/Application Support/dakiya`. The limits are in
-`config.toml` there:
-
-```toml
-[storage]
-body_cache_mb = 200        # text of opened messages, least recently used go first
-headers_per_folder = 5000
-```
+Everything is in `~/Library/Application Support/dakiya`. Settings > Storage shows how
+much that is, and limits it: by default to 200 MB of opened messages, of which the least
+recently read go first, and 5,000 headers per folder. These and all other settings are in
+`config.toml` there.
 
 Attachments are never cached. Passwords and tokens are in the macOS Keychain.
 
 ## Privacy
 
 HTML messages are shown in a web view without scripts, cookies or navigation, and
-nothing it loads is stored. Remote images stay off until you choose *Load images*
-(`i`), because loading them tells the sender that you opened the message. Links open
-in your browser.
+nothing it loads is stored. Links open in your browser.
+
+Remote images load by default, always encrypted. That can tell the sender that you opened
+the message, and from which IP address. To decide for each message instead, turn off
+*Load images* in Settings > Reading. In Junk they never load until you ask.
 
 Connections are always encrypted, except to servers on this Mac. Nothing is deleted
 permanently; deleting moves mail to Trash.

@@ -6,6 +6,9 @@
 //! Keys and clicks take the same path as real ones, in the newest window.
 //! `web:FILE` takes a picture of the web view, which `shot` leaves out.
 //! `native:KEY` clicks into the web view and presses a key there, by way of AppKit.
+//! `do:Name` runs an action, as the menu bar would. `pane:N` opens a pane of the settings.
+//! `behind` puts the window on screen behind all others and logs its number, for
+//! pictures that include what macOS draws.
 //! `size:WxH` resizes the window.
 //! `scroll:N` scrolls the message list. `dark` and `light` switch the theme. The app quits after the last step.
 
@@ -18,13 +21,7 @@ use gpui::{WindowAppearance, WindowBounds, WindowKind, WindowOptions, point, px}
 /// Out of sight, and never in front of what someone is working on.
 pub fn offscreen(options: WindowOptions, size: Size<Pixels>) -> WindowOptions {
     let origin = point(px(-10_000.), px(-10_000.));
-    WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds { origin, size })),
-        window_background: Default::default(),
-        focus: false,
-        kind: WindowKind::PopUp,
-        ..options
-    }
+    WindowOptions { window_bounds: Some(WindowBounds::Windowed(Bounds { origin, size })), focus: false, kind: WindowKind::PopUp, ..options }
 }
 
 pub fn start(cx: &mut App) {
@@ -69,7 +66,20 @@ fn run(step: &str, window: &mut Window, cx: &mut App) {
     } else if let Some((w, h)) = step.strip_prefix("size:").and_then(|p| p.split_once('x')) {
         window.resize(Size { width: px(w.parse().unwrap_or(1180.)), height: px(h.parse().unwrap_or(760.)) });
     } else if step == "dark" || step == "light" {
+        crate::native::set_appearance(step == "dark");
         crate::theme::apply(if step == "dark" { WindowAppearance::Dark } else { WindowAppearance::Light }, cx);
+    } else if step == "behind" {
+        crate::native::put_behind(window);
+    } else if let Some(name) = step.strip_prefix("do:") {
+        match cx.build_action(&format!("dakiya::{name}"), None) {
+            Ok(action) => window.dispatch_action(action, cx),
+            Err(e) => tracing::error!("{name}: {e}"),
+        }
+    } else if let Some(i) = step.strip_prefix("pane:") {
+        let settings = window.root::<crate::settings::SettingsWindow>().flatten();
+        if let Some(s) = settings {
+            s.update(cx, |s, cx| s.show_nth(i.parse().unwrap_or(0), window, cx));
+        }
     } else if let Some(text) = step.strip_prefix("text:") {
         for c in text.chars() {
             let key = if c == '_' { "space".into() } else { c.to_string() };

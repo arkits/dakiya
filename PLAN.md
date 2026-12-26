@@ -67,7 +67,7 @@ against). Core owns a tokio runtime; the UI awaits its handles.
   flags, archive/trash/move, attachments, cache limits. Integration tests against
   real Dovecot and SMTP servers.
 - **M2 App (done)**: accounts sidebar, message list, reader, search, compose/reply,
-  add-account flow, light/dark, live updates via IDLE.
+  settings, light/dark, live updates via IDLE.
 - **M3 Daily driver**: drafts synced to the server, outbox with undo-send,
   conversation view, notifications, contact completion, moving to any folder from
   the app (the CLI can).
@@ -75,12 +75,15 @@ against). Core owns a tokio runtime; the UI awaits its handles.
 
 ## Decisions worth revisiting
 
-- No remote content by default. The app shows HTML in a `WKWebView` with scripts,
-  navigation and storage off. Embedded (`cid:`) images are fetched when shown and
+- Remote images load by default, over TLS only, except in Junk; a setting turns them
+  off. The app shows HTML in a `WKWebView` with scripts, navigation and storage off. Embedded (`cid:`) images are fetched when shown and
   not cached. The command line tool turns HTML into text.
 - Gmail's tabs aren't IMAP folders. Each is a search of the inbox
   (`X-GM-RAW "category:…"`) with a cached window of its own, so *Primary* reaches
   back as far as it needs to without loading everything in between. *Primary* is
   whatever is in no other tab.
+- The sidebar's glass is the system's own: an `NSSplitViewController` sidebar lies
+  below GPUI's view, which paints no background there. Imitations miss how it
+  follows the macOS version, the active window and Reduce Transparency.
 - Nothing is deleted permanently. "Delete" moves to Trash.
 - Plaintext connections are refused except to localhost.

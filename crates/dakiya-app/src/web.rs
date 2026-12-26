@@ -8,6 +8,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use crate::{native, rt};
 use block2::DynBlock;
 use dakiya_core::Mail;
 use dakiya_core::html::{WebPage, safe_link};
@@ -23,9 +24,6 @@ use objc2_web_kit::{
     WKNavigation, WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationType, WKURLSchemeHandler,
     WKURLSchemeTask, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore,
 };
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-
-use crate::rt;
 
 type Image = Option<(String, Vec<u8>)>;
 
@@ -211,9 +209,7 @@ impl WebPane {
     /// `clicked` runs when the message is clicked, which gpui doesn't notice.
     pub fn new(mail: Mail, window: &Window, cx: &App, clicked: impl Fn() + 'static) -> Option<Self> {
         let mtm = MainThreadMarker::new()?;
-        let RawWindowHandle::AppKit(handle) = HasWindowHandle::window_handle(window).ok()?.as_raw() else { return None };
-        // SAFETY: gpui's own view, which lives as long as the window.
-        let parent: &NSView = unsafe { handle.ns_view.cast().as_ref() };
+        let parent = native::view(window)?;
 
         let message = Rc::new(Cell::new(0));
         let (cx, current) = (cx.to_async(), message.clone());
@@ -251,7 +247,8 @@ impl WebPane {
         Some(Self { view, guard, message })
     }
 
-    pub fn load(&self, message: i64, page: &WebPage, background: Hsla) {
+    /// `text_size` is in percent.
+    pub fn load(&self, message: i64, page: &WebPage, background: Hsla, text_size: u16) {
         self.message.set(message);
         // SAFETY: constants of AppKit.
         let name = unsafe { if page.dark { NSAppearanceNameDarkAqua } else { NSAppearanceNameAqua } };
@@ -270,6 +267,7 @@ impl WebPane {
         unsafe {
             self.view.setUnderPageBackgroundColor(Some(&color));
             self.view.setMagnification(1.);
+            self.view.setPageZoom(f64::from(text_size) / 100.);
             self.view.loadHTMLString_baseURL(&html, None);
         }
     }
@@ -317,10 +315,7 @@ impl WebPane {
 /// The web view in `window`.
 #[cfg(feature = "drive")]
 fn find(window: &Window) -> Option<Retained<PageView>> {
-    let RawWindowHandle::AppKit(handle) = HasWindowHandle::window_handle(window).ok()?.as_raw() else { return None };
-    // SAFETY: gpui's own view, on the main thread.
-    let parent: &NSView = unsafe { handle.ns_view.cast().as_ref() };
-    parent.subviews().iter().find_map(|v| v.downcast::<PageView>().ok())
+    native::view(window)?.subviews().iter().find_map(|v| v.downcast::<PageView>().ok())
 }
 
 /// Click into the web view, then press a key, once the current update is over.

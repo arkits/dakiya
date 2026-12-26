@@ -11,7 +11,6 @@ use gpuikit::elements::tooltip::tooltip;
 
 #[derive(Clone, Copy)]
 pub struct Palette {
-    pub sidebar: Hsla,
     pub list: Hsla,
     pub page: Hsla,
     pub raised: Hsla,
@@ -31,7 +30,6 @@ impl Global for Palette {}
 
 fn light() -> Palette {
     Palette {
-        sidebar: rgba(0xeeedebe6).into(),
         list: rgb(0xfafaf9).into(),
         page: rgb(0xffffff).into(),
         raised: rgb(0xffffff).into(),
@@ -50,7 +48,6 @@ fn light() -> Palette {
 
 fn dark() -> Palette {
     Palette {
-        sidebar: rgba(0x161617e6).into(),
         list: rgb(0x1a1a1b).into(),
         page: rgb(0x1f1f20).into(),
         raised: rgb(0x2a2a2c).into(),

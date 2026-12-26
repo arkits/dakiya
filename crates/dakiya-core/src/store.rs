@@ -2,6 +2,7 @@
 //! cache, all in one SQLite file.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use anyhow::{Context, Result};
@@ -164,7 +165,7 @@ pub struct Incoming {
     pub headers: Headers,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Default)]
 pub struct StorageStats {
     pub disk_bytes: u64,
     pub headers: u64,
@@ -175,7 +176,7 @@ pub struct StorageStats {
 
 pub struct Store {
     conn: Mutex<Connection>,
-    body_limit: u64,
+    body_limit: AtomicU64,
 }
 
 const SCHEMA: &str = "
@@ -298,7 +299,7 @@ impl Store {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
         }
-        let store = Self { conn: Mutex::new(conn), body_limit };
+        let store = Self { conn: Mutex::new(conn), body_limit: body_limit.into() };
         {
             let mut c = store.lock();
             // Immediate, so the CLI and the app can't both create the schema.
@@ -552,14 +553,14 @@ impl Store {
 
     pub fn put_body(&self, e: &Envelope, body: &Body) -> Result<()> {
         let data = zstd::encode_all(&serde_json::to_vec(body)?[..], 9)?;
-        if data.len() as u64 > self.body_limit {
+        if data.len() as u64 > self.body_limit() {
             return Ok(());
         }
         self.lock().execute(
             "INSERT OR REPLACE INTO bodies (key, data, used) VALUES (?, ?, unixepoch('subsec') * 1000)",
             params![e.body_key(), data],
         )?;
-        self.evict(self.body_limit)
+        self.evict(self.body_limit())
     }
 
     /// Drop the least recently used bodies until they fit in `limit` bytes.
@@ -579,6 +580,15 @@ impl Store {
         )?;
         drop(c);
         self.reclaim()
+    }
+
+    fn body_limit(&self) -> u64 {
+        self.body_limit.load(Ordering::Relaxed)
+    }
+
+    pub fn set_body_limit(&self, bytes: u64) -> Result<()> {
+        self.body_limit.store(bytes, Ordering::Relaxed);
+        self.evict(bytes)
     }
 
     // Housekeeping -----------------------------------------------------------
@@ -638,7 +648,7 @@ impl Store {
             headers: one("SELECT count(*) FROM messages")?,
             bodies: one("SELECT count(*) FROM bodies")?,
             body_bytes: one("SELECT coalesce(sum(length(data)), 0) FROM bodies")?,
-            body_limit: self.body_limit,
+            body_limit: self.body_limit(),
         })
     }
 }

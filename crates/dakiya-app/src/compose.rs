@@ -232,6 +232,24 @@ impl Compose {
         v
     }
 
+    /// Change the sender, and the signature with it unless it was edited.
+    fn write_from(&mut self, id: String, cx: &mut Context<Self>) {
+        let signature = |id: &str| self.accounts.iter().find(|a| a.id == id).map(dakiya_core::send::signature).unwrap_or_default();
+        let (old, new) = (signature(&self.account), signature(&id));
+        let swap = |text: &str| match text.find(&old) {
+            Some(at) if !old.is_empty() => format!("{}{new}{}", &text[..at], &text[at + old.len()..]),
+            // Below what is written, above what is quoted.
+            _ => match text.find("\n\nOn ").or_else(|| text.find("\n\n-----")) {
+                Some(at) => format!("{}{new}{}", &text[..at], &text[at..]),
+                None => format!("{text}{new}"),
+            },
+        };
+        let text = swap(self.body.read(cx).content());
+        self.original.text = swap(&self.original.text);
+        self.body.update(cx, |s, cx| s.set_content_silent(text, cx));
+        self.account = id;
+    }
+
     fn sender(&self) -> SharedString {
         self.accounts.iter().find(|a| a.id == self.account).map(|a| a.email.clone()).unwrap_or_default().into()
     }
@@ -335,7 +353,7 @@ impl Render for Compose {
                         .hover(move |s| s.text_color(p.accent))
                         .child(SharedString::from(a.email.clone()))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.account = id.clone();
+                            this.write_from(id.clone(), cx);
                             this.choosing_account = false;
                             cx.notify();
                         }))

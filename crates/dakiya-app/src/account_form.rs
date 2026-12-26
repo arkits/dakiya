@@ -1,16 +1,17 @@
-//! Adding an account, and signing in to or removing an existing one.
+//! Adding an account, and changing or removing an existing one.
 
 use dakiya_core::config::OAuthClient;
 use dakiya_core::{Account, Auth, CATEGORIES, Mail, Protocol, Provider, Server};
 use gpui::prelude::*;
 use gpui::{Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, SharedString, Subscription, Task, Window, div, px};
+use gpuikit::elements::input::text_area;
 use gpuikit::input::{InputState, InputStateEvent, SubmitOn};
 
 use crate::menu::{self, Back, NextField, PreviousField};
 use crate::password::{PasswordField, Submitted};
 use crate::rt;
 use crate::theme::{Palette, PaletteExt, alpha, button};
-use crate::ui::{cycle, field, labelled};
+use crate::ui::{cycle, field, input_box, labelled, segmented, setting, switch};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -48,9 +49,7 @@ impl Kind {
 pub enum FormEvent {
     /// The account with this id can be used now.
     SignedIn(String),
-    Removed(String),
-    /// Other inbox tabs were chosen. The form stays open.
-    TabsChanged(String),
+    Removed,
     Cancelled,
 }
 
@@ -58,7 +57,8 @@ pub struct AccountForm {
     mail: Mail,
     /// The account being changed; none when adding one.
     existing: Option<Account>,
-    /// Shown instead of the title when this is the first thing people see.
+    /// The first thing people see, in the main window. Otherwise this is part
+    /// of the settings.
     welcome: bool,
     kind: Kind,
     app_password: bool,
@@ -68,6 +68,7 @@ pub struct AccountForm {
     confirm_remove: bool,
     email: Entity<InputState>,
     name: Entity<InputState>,
+    signature: Entity<InputState>,
     username: Entity<InputState>,
     incoming: Entity<InputState>,
     smtp: Entity<InputState>,
@@ -77,6 +78,8 @@ pub struct AccountForm {
     focus: FocusHandle,
     running: Option<Task<()>>,
     error: Option<SharedString>,
+    /// Signing in again worked.
+    signed_in: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -89,7 +92,7 @@ impl Focusable for AccountForm {
 }
 
 impl AccountForm {
-    pub fn new(mail: Mail, existing: Option<Account>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(mail: Mail, existing: Option<Account>, welcome: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut subscriptions = Vec::new();
         let mut input = |cx: &mut Context<Self>| {
             let state = cx.new(|cx| InputState::new_singleline(cx).submit_on(SubmitOn::Enter));
@@ -105,6 +108,16 @@ impl AccountForm {
         incoming.update(cx, |s, cx| s.set_content_silent(MIGADU_IMAP, cx));
         smtp.update(cx, |s, cx| s.set_content_silent(MIGADU_SMTP, cx));
         let (client_id, client_secret) = (input(cx), input(cx));
+        let signature = cx.new(InputState::new_multiline);
+        subscriptions.push(cx.subscribe(&signature, |this: &mut Self, _, e: &InputStateEvent, cx| {
+            if matches!(e, InputStateEvent::TextChanged) {
+                this.edited(cx);
+            }
+        }));
+        if let Some(a) = &existing {
+            name.update(cx, |s, cx| s.set_content_silent(a.name.as_str(), cx));
+            signature.update(cx, |s, cx| s.set_content_silent(a.signature.as_str(), cx));
+        }
         let password = cx.new(PasswordField::new);
         subscriptions.push(cx.subscribe_in(&password, window, |this, _, _: &Submitted, window, cx| this.submit(window, cx)));
 
@@ -114,7 +127,7 @@ impl AccountForm {
             Some(Provider::Custom) => Kind::Other,
         };
         let this = Self {
-            welcome: mail.accounts().is_empty(),
+            welcome,
             app_password: existing.as_ref().is_some_and(|a| a.auth == Auth::Password),
             mail,
             existing,
@@ -124,6 +137,7 @@ impl AccountForm {
             confirm_remove: false,
             email,
             name,
+            signature,
             username,
             incoming,
             smtp,
@@ -133,14 +147,26 @@ impl AccountForm {
             focus: cx.focus_handle(),
             running: None,
             error: None,
+            signed_in: false,
             _subscriptions: subscriptions,
         };
-        let first = this.fields(cx).into_iter().next().unwrap_or_else(|| this.focus.clone());
+        let first = this.fields(cx).into_iter().next().filter(|_| this.existing.is_none()).unwrap_or_else(|| this.focus.clone());
         window.focus(&first, cx);
         this
     }
 
     fn edited(&mut self, cx: &mut Context<Self>) {
+        // Settings apply as they are typed.
+        if let Some(account) = &mut self.existing {
+            let (name, signature) = (Self::text(&self.name, cx), self.signature.read(cx).content().trim_end().to_owned());
+            if name != account.name || signature != account.signature {
+                (account.name, account.signature) = (name, signature);
+                if let Err(e) = self.mail.set_identity(&account.id, &account.name, &account.signature) {
+                    self.error = Some(format!("{e:#}").into());
+                    return cx.notify();
+                }
+            }
+        }
         if self.error.take().is_some() {
             cx.notify();
         }
@@ -163,6 +189,8 @@ impl AccountForm {
         let mut v = Vec::new();
         if self.existing.is_none() {
             v.extend([self.email.focus_handle(cx), self.name.focus_handle(cx)]);
+        } else {
+            v.extend([self.name.focus_handle(cx), self.signature.focus_handle(cx)]);
         }
         if self.needs_client() {
             v.push(self.client_id.focus_handle(cx));
@@ -240,6 +268,7 @@ impl AccountForm {
             if account.is_gmail() { typed.split_whitespace().collect() } else { typed.to_owned() }
         });
         self.error = None;
+        self.signed_in = false;
         let (mail, existing, id) = (self.mail.clone(), self.existing.is_some(), account.id.clone());
         self.running = Some(cx.spawn_in(window, async move |this, cx| {
             let result = rt::io(async move {
@@ -259,6 +288,7 @@ impl AccountForm {
                     Ok(()) => {
                         this.password.update(cx, |p, _| p.clear());
                         window.activate_window();
+                        this.signed_in = existing;
                         cx.emit(FormEvent::SignedIn(id));
                     }
                     Err(e) => this.error = Some(format!("{e:#}").into()),
@@ -284,7 +314,7 @@ impl AccountForm {
             return cx.notify();
         }
         match self.mail.remove_account(&account.id) {
-            Ok(()) => cx.emit(FormEvent::Removed(account.id.clone())),
+            Ok(()) => cx.emit(FormEvent::Removed),
             Err(e) => self.error = Some(format!("{e:#}").into()),
         }
         cx.notify();
@@ -325,10 +355,7 @@ impl AccountForm {
         let tabs: Vec<&str> = CATEGORIES[1..].iter().copied().filter(|t| account.has_tab(t) != (*t == name)).collect();
         let id = account.id.clone();
         match self.mail.set_tabs(&id, &tabs).and_then(|()| self.mail.account(&id)) {
-            Ok(account) => {
-                self.existing = Some(account);
-                cx.emit(FormEvent::TabsChanged(id));
-            }
+            Ok(account) => self.existing = Some(account),
             Err(e) => self.error = Some(format!("{e:#}").into()),
         }
         cx.notify();
@@ -364,23 +391,47 @@ impl AccountForm {
         cx: &mut Context<Self>,
         pick: impl Fn(&mut Self, usize, &mut Window, &mut Context<Self>) + Clone + 'static,
     ) -> gpui::Div {
-        div().flex().p(px(2.)).gap(px(2.)).rounded(px(7.)).bg(p.hover).children(options.into_iter().enumerate().map(|(i, (label, on))| {
-            let pick = pick.clone();
-            div()
-                .id((id, i))
-                .flex_1()
-                .h(px(24.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(5.))
-                .text_size(px(12.5))
-                .cursor_pointer()
-                .when(on, |d| d.bg(p.selected).font_weight(FontWeight::MEDIUM))
-                .when(!on, |d| d.text_color(p.muted))
-                .child(label)
-                .on_click(cx.listener(move |this, _, window, cx| pick(this, i, window, cx)))
-        }))
+        segmented(id, options, p, cx.listener(move |this, i: &usize, window, cx| pick(this, *i, window, cx)))
+    }
+
+    /// Who mail from this account is from. Applies at once.
+    fn identity(&self, account: &Account, p: Palette, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
+        let focused = self.signature.focus_handle(cx).is_focused(window);
+        let several = self.mail.accounts();
+        let usual = self.mail.settings().default_account;
+        let first = several.first().map(|a| a.id.clone());
+        let on = usual.or(first).as_deref() == Some(&account.id);
+        let id = account.id.clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(15.))
+            .child(field("Your name", &self.name, "Shown to people you write to", window, cx))
+            .child(labelled(
+                "Signature",
+                input_box(focused, p)
+                    .h(px(74.))
+                    .items_start()
+                    .py(px(6.))
+                    .child(div().size_full().child(text_area(&self.signature, cx).text_size(px(13.)).line_height(px(19.)))),
+                p,
+            ))
+            .when(several.len() > 1, |d| {
+                d.child(setting(
+                    "Write new messages from this account",
+                    None,
+                    // One account always has this, so it is given to another, not taken away.
+                    switch("usual", on, p).when(on, |d| d.opacity(0.6).cursor_default()).when(!on, |d| {
+                        d.on_click(cx.listener(move |this, _, _, cx| {
+                            if let Err(e) = this.mail.change_settings(|s| s.default_account = Some(id.clone())) {
+                                this.error = Some(format!("{e:#}").into());
+                            }
+                            cx.notify();
+                        }))
+                    }),
+                    p,
+                ))
+            })
     }
 
     fn link(&self, id: &'static str, label: &'static str, url: &'static str, p: Palette) -> impl IntoElement + use<> {
@@ -446,6 +497,8 @@ impl Render for AccountForm {
             _ if adding => "Add account",
             _ => "Sign in",
         };
+        // Nothing to call attention to when all is well.
+        let prominent = adding || self.needs_client();
 
         let kinds = adding.then(|| {
             let options = Kind::ALL.iter().map(|k| (k.label(), *k == self.kind)).collect();
@@ -472,13 +525,16 @@ impl Render for AccountForm {
 
         let tabs = self.existing.clone().filter(Account::is_gmail).map(|a| self.tab_choice(&a, p, cx));
 
+        let identity = self.existing.clone().map(|a| self.identity(&a, p, window, cx));
+
         let content = div()
-            .p(px(24.))
+            .p(px(if self.welcome { 24. } else { 20. }))
             .flex()
             .flex_col()
             .gap(px(15.))
             .child(div().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).truncate().child(title))
             .children(kinds)
+            .children(identity)
             .children(tabs)
             .when(adding, |d| {
                 let hint = match self.kind {
@@ -533,6 +589,7 @@ impl Render for AccountForm {
             .children(self.error.clone().map(|e| {
                 div().px(px(10.)).py(px(8.)).rounded(px(6.)).bg(alpha(p.accent, 0.1)).text_size(px(12.5)).line_height(px(18.)).child(e)
             }))
+            .when(self.signed_in, |d| d.child(div().text_size(px(12.5)).text_color(p.muted).child("Signed in.")))
             .when(busy, |d| {
                 d.child(div().text_size(px(12.5)).text_color(p.muted).child(if oauth {
                     "Finish signing in in your browser…"
@@ -565,11 +622,11 @@ impl Render for AccountForm {
                         )
                     })
                     .child(div().flex_1())
-                    .when(busy || !self.welcome, |d| {
+                    .when(busy || (adding && !self.welcome), |d| {
                         d.child(button("cancel", "Cancel", false, p).on_click(cx.listener(|this, _, _, cx| this.cancel(cx))))
                     })
                     .child(
-                        button("submit", action, true, p)
+                        button("submit", action, prominent, p)
                             .when(busy, |d| d.opacity(0.5))
                             .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
                     ),
@@ -591,15 +648,9 @@ impl Render for AccountForm {
             .on_action(cx.listener(|this, _: &NextField, window, cx| cycle(&this.fields(cx), false, window, cx)))
             .on_action(cx.listener(|this, _: &PreviousField, window, cx| cycle(&this.fields(cx), true, window, cx)))
             .on_action(cx.listener(|this, _: &Back, _, cx| this.cancel(cx)))
-            .occlude()
-            .w(px(420.))
-            .max_h_full()
             .overflow_y_scroll()
-            .rounded(px(12.))
-            .bg(p.page)
-            .border_1()
-            .border_color(p.line)
-            .when(!self.welcome, |d| d.shadow_xl())
+            .when(!self.welcome, |d| d.size_full())
+            .when(self.welcome, |d| d.w(px(420.)).max_h_full().rounded(px(12.)).bg(p.page).border_1().border_color(p.line))
             .child(content)
     }
 }

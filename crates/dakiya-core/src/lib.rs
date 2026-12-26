@@ -16,7 +16,7 @@ pub mod secrets;
 pub mod send;
 pub mod store;
 
-pub use config::{Account, Auth, Config, Protocol, Provider, Security, Server, Storage};
+pub use config::{Account, Auth, Config, Protocol, Provider, Security, Server, Settings, Storage};
 pub use mail::{Event, Mail, SearchResult};
 pub use mime::{AttachmentInfo, Body};
 pub use send::Draft;
