@@ -188,6 +188,15 @@ impl TabBar {
     pub fn select(&self, tab: usize) {
         self.toolbar.setSelectedItemIdentifier(Some(&NSString::from_str(self.tabs[tab].label)));
     }
+
+    /// Do what a click does, after the current update.
+    #[cfg(feature = "drive")]
+    pub fn press(&self, tab: usize) {
+        let items = self.toolbar.items();
+        let item = items.objectAtIndex(tab);
+        // SAFETY: what AppKit sends, with the same argument.
+        unsafe { msg_send![&*self._delegate, performSelector: sel!(pick:), withObject: &*item, afterDelay: 0.0f64] }
+    }
 }
 
 /// Put `window` on screen, but behind the windows of all other programs, and

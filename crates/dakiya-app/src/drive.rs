@@ -78,7 +78,7 @@ fn run(step: &str, window: &mut Window, cx: &mut App) {
     } else if let Some(i) = step.strip_prefix("pane:") {
         let settings = window.root::<crate::settings::SettingsWindow>().flatten();
         if let Some(s) = settings {
-            s.update(cx, |s, cx| s.show_nth(i.parse().unwrap_or(0), window, cx));
+            s.read(cx).press_tab(i.parse().unwrap_or(0));
         }
     } else if let Some(text) = step.strip_prefix("text:") {
         for c in text.chars() {

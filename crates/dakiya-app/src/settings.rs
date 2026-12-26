@@ -189,8 +189,10 @@ impl SettingsWindow {
     }
 
     #[cfg(feature = "drive")]
-    pub fn show_nth(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.show(Pane::ALL[i], window, cx);
+    pub fn press_tab(&self, i: usize) {
+        if let Some(tabs) = &self.tabs {
+            tabs.press(i);
+        }
     }
 
     /// Something changed, here or elsewhere.
