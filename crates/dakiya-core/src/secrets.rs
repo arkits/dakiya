@@ -197,33 +197,54 @@ mod keychain {
     const SERVICE: &str = "dev.dakiya.mail";
 
     /// errSecItemNotFound
-    const NOT_FOUND: i32 = -25300;
+    pub const NOT_FOUND: i32 = -25300;
     /// errSecAuthFailed
-    const NOT_ALLOWED: i32 = -25293;
+    pub const NOT_ALLOWED: i32 = -25293;
     /// errSecUserCanceled
     const CANCELLED: i32 = -128;
 
     pub fn get(key: &str) -> Result<Read> {
-        match get_generic_password(SERVICE, key) {
-            Ok(v) => Ok(Read::Value(String::from_utf8(v)?)),
-            Err(e) if e.code() == NOT_FOUND => Ok(Read::Missing),
-            Err(e) if matches!(e.code(), NOT_ALLOWED | CANCELLED) => Ok(Read::Refused),
-            Err(e) => Err(e.into()),
+        if let Ok(v) = quietly(key) {
+            return Ok(Read::Value(String::from_utf8(v)?));
         }
+        let value = match get_generic_password(SERVICE, key) {
+            Ok(v) => String::from_utf8(v)?,
+            Err(e) if e.code() == NOT_FOUND => return Ok(Read::Missing),
+            Err(e) if matches!(e.code(), NOT_ALLOWED | CANCELLED) => return Ok(Read::Refused),
+            Err(e) => return Err(e.into()),
+        };
+        // The user agreed. macOS checks two lists of programs, asks for each,
+        // and can end up with us in only one, so that it asks again next time
+        // in spite of "Always Allow". Then make the item ours.
+        if let Err(e) = set_if_foreign(key, &value) {
+            tracing::warn!("keeping Keychain permission: {e:#}");
+        }
+        Ok(Read::Value(value))
     }
 
     pub fn set(key: &str, value: &str) -> Result<()> {
-        // Updating an item that belongs to another build works, but leaves it
-        // readable by neither. Replace it, which makes it ours.
-        if belongs_to_another(key)? {
-            delete(key)?;
+        if set_if_foreign(key, value)? {
+            return Ok(());
         }
         Ok(set_generic_password(SERVICE, key, value.as_bytes())?)
     }
 
-    fn belongs_to_another(key: &str) -> Result<bool, Error> {
+    /// Replace an item that belongs to another build, which makes it ours.
+    /// Updating it would work too, but leave it readable by neither.
+    fn set_if_foreign(key: &str, value: &str) -> Result<bool> {
+        if !quietly(key).is_err_and(|e| e.code() == NOT_ALLOWED) {
+            return Ok(false);
+        }
+        delete(key)?;
+        // The old copy is gone, so don't give up at the first problem.
+        set_generic_password(SERVICE, key, value.as_bytes()).or_else(|_| set_generic_password(SERVICE, key, value.as_bytes()))?;
+        Ok(true)
+    }
+
+    /// Read without asking the user anything.
+    pub fn quietly(key: &str) -> Result<Vec<u8>, Error> {
         let _quiet = SecKeychain::disable_user_interaction()?;
-        Ok(get_generic_password(SERVICE, key).is_err_and(|e| e.code() == NOT_ALLOWED))
+        get_generic_password(SERVICE, key)
     }
 
     /// Unlike `SecItemDelete`, this also works on items of other builds.
@@ -314,23 +335,22 @@ mod tests {
         assert!(app.password("a").is_err());
     }
 
-    /// Uses the real Keychain, with prompts turned off. Copies of this program
+    /// Uses the real Keychain, but only in ways that never prompt. Copies of this program
     /// with different signatures stand in for two builds, and every step is a
     /// new process, since a running one may not see what others changed.
     #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "writes to the login Keychain"]
     fn signing_in_from_another_build_takes_over_the_item() {
-        use security_framework::os::macos::keychain::SecKeychain;
         const KEY: &str = "dakiya-self-test/password";
         if let Ok(step) = std::env::var("DAKIYA_KEYCHAIN_STEP") {
-            let _quiet = SecKeychain::disable_user_interaction().unwrap();
+            let read = || keychain::quietly(KEY).map_err(|e| e.code());
             match step.split_once(' ').unwrap_or((&step, "")) {
                 ("set", value) => keychain::set(KEY, value).unwrap(),
-                ("reads", value) => assert!(matches!(keychain::get(KEY).unwrap(), Read::Value(v) if v == value)),
-                ("refused", _) => assert!(matches!(keychain::get(KEY).unwrap(), Read::Refused)),
+                ("reads", value) => assert_eq!(read().unwrap(), value.as_bytes()),
+                ("refused", _) => assert_eq!(read(), Err(keychain::NOT_ALLOWED)),
                 ("delete", _) => keychain::delete(KEY).unwrap(),
-                ("missing", _) => assert!(matches!(keychain::get(KEY).unwrap(), Read::Missing)),
+                ("missing", _) => assert_eq!(read(), Err(keychain::NOT_FOUND)),
                 _ => panic!("{step}"),
             }
             return;
