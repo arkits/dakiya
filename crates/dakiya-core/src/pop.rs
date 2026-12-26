@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail, ensure};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 use crate::config::{Account, Security};
-use crate::net::{self, Stream};
+use crate::net::{self, Rejected, Stream};
 
 const TIMEOUT: Duration = Duration::from_secs(90);
 /// Refuse to buffer more than this for one message.
@@ -40,7 +40,9 @@ impl Pop {
             let login = account.login();
             ensure!(!login.contains(['\r', '\n']) && !password.contains(['\r', '\n']), "invalid character in the sign-in");
             pop.command(&format!("USER {login}")).await?;
-            pop.command(&format!("PASS {password}")).await.with_context(|| format!("{} rejected the sign-in for {login}", server.host))?;
+            pop.command(&format!("PASS {password}"))
+                .await
+                .with_context(|| Rejected(format!("{} rejected the sign-in for {login}", server.host)))?;
             Ok(pop)
         };
         tokio::time::timeout(Duration::from_secs(45), work)

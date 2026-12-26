@@ -1,9 +1,12 @@
 #!/bin/sh
 # Build dist/Dakiya.app, with the command line tool inside. DIST changes the folder.
 #
-# Signed ad hoc, which is enough for this Mac. Set CODESIGN_IDENTITY to a
-# certificate from your keychain to use that instead. With a stable identity,
-# macOS remembers Keychain permission across rebuilds.
+# macOS ties Keychain permission to the signature. With a certificate from Apple
+# it lasts across rebuilds, so one is used if you have it (free: Xcode >
+# Settings > Accounts > your Apple ID > Manage Certificates > + > Apple
+# Development). Without one the app is signed ad hoc, and macOS asks again after
+# every rebuild; a self-signed certificate doesn't change that.
+# CODESIGN_IDENTITY picks a certificate, or "-" for ad hoc.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -44,6 +47,11 @@ cat >"$app/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-codesign --force --deep --sign "${CODESIGN_IDENTITY:--}" "$app"
+identity=${CODESIGN_IDENTITY:-$(security find-identity -v -p codesigning |
+    awk '/"(Developer ID Application|Apple Development): /{print $2; exit}')}
+# One identifier for both programs, so that they can share permission.
+for path in "$app/Contents/MacOS/dakiya" "$app"; do
+    codesign --force --identifier dev.dakiya.Dakiya --sign "${identity:--}" "$path"
+done
 codesign --verify --strict "$app"
 du -sh "$app"

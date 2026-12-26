@@ -66,6 +66,18 @@ pub async fn upgrade(stream: Stream, host: &str) -> Result<Stream> {
     Ok(Box::new(tls))
 }
 
+/// The server answered, and said no to the credentials.
+#[derive(Debug)]
+pub struct Rejected(pub String);
+
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Rejected {}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -17,7 +17,7 @@ use imap_proto::{
 
 use crate::config::{Account, Security};
 use crate::mime::{self, AttachmentInfo, Body};
-use crate::net::{self, Stream};
+use crate::net::{self, Rejected, Stream};
 use crate::oauth;
 use crate::store::{ANSWERED, DRAFT, FLAGGED, Incoming, Role, SEEN};
 
@@ -145,7 +145,7 @@ impl Imap {
             Credential::Password(p) => client.login(login, p).await,
             Credential::Token(t) => client.authenticate("XOAUTH2", XOAuth2(Some(oauth::xoauth2(login, t)?))).await,
         }
-        .map_err(|(e, _)| anyhow!("{} rejected the sign-in for {login}: {}", server.host, reason(&e.to_string())))?;
+        .map_err(|(e, _)| Rejected(format!("{} rejected the sign-in for {login}: {}", server.host, reason(&e.to_string()))))?;
 
         let mut this = Self { session, caps: Caps::default(), selected: None };
         let caps = this.session.capabilities().await?;

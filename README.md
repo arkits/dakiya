@@ -24,8 +24,10 @@ ln -s /Applications/Dakiya.app/Contents/MacOS/dakiya ~/.local/bin/dakiya   # opt
 ```
 
 The app and the command line tool share accounts and cached mail. macOS asks
-once per program for access to the saved passwords, and again after a rebuild
-unless you sign with your own certificate (`CODESIGN_IDENTITY`).
+once per saved password; choose *Always Allow*. Each program asks separately,
+and so does each rebuild, unless you have a signing certificate from Apple.
+A free one will do: in Xcode, Settings > Accounts, add your Apple ID, then Manage
+Certificates > + > Apple Development. `bundle.sh` uses it from then on.
 
 ## Accounts
 

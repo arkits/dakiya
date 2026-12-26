@@ -15,6 +15,7 @@ use tokio::net::TcpListener;
 use url::Url;
 
 use crate::config::{Account, OAuthClient, OAuthClients, Provider};
+use crate::net::Rejected;
 use crate::secrets::{Secrets, Tokens};
 
 /// What an access token is for. Microsoft issues one token per API.
@@ -157,12 +158,18 @@ impl Tokenizer {
         }
         let ep = endpoints(account.provider)?;
         let client = client(clients, account.provider)?;
-        let saved = self.secrets.tokens(&account.id)?;
+        // The Keychain may stop to ask the user for permission.
+        let (secrets, id) = (self.secrets.clone(), account.id.clone());
+        let saved = tokio::task::spawn_blocking(move || secrets.tokens(&id)).await??;
         let mut form = vec![("grant_type", "refresh_token"), ("refresh_token", &saved.refresh)];
         if let Some(s) = scope(account.provider, resource) {
             form.push(("scope", s));
         }
-        let res = self.request(ep, &client, form).await?;
+        let res = self.request(ep, &client, form).await.inspect_err(|e| {
+            if e.is::<Rejected>() {
+                self.secrets.reread(&account.id);
+            }
+        })?;
         // Microsoft rotates refresh tokens; Google doesn't return a new one.
         if let Some(refresh) = &res.refresh_token
             && *refresh != saved.refresh
@@ -197,7 +204,7 @@ impl Tokenizer {
         }
         match serde_json::from_slice::<TokenError>(&body) {
             Ok(e) if e.error == "invalid_grant" => {
-                bail!("the sign-in has expired or was revoked; sign in again ({})", e.error_description)
+                Err(Rejected(format!("the sign-in has expired or was revoked; sign in again ({})", e.error_description)).into())
             }
             Ok(e) => bail!("OAuth error {}: {}", e.error, e.error_description),
             Err(_) => bail!("OAuth server returned {status}"),

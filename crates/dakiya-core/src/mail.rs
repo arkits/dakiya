@@ -12,6 +12,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
 use crate::config::{self, Account, Auth, Config, OAuthClient, Protocol, Provider};
 use crate::imap::{Credential, Imap};
 use crate::mime::{self, AttachmentInfo, Body};
+use crate::net::Rejected;
 use crate::oauth::{Resource, Tokenizer};
 use crate::pop::Pop;
 use crate::query::Query;
@@ -241,7 +242,7 @@ impl Mail {
     pub async fn verify(&self, account: &Account) -> Result<()> {
         match account.protocol {
             Protocol::Imap => {
-                let imap = Imap::connect(account, &self.credential(account).await?).await?;
+                let imap = self.connect(account).await?;
                 imap.logout().await;
             }
             Protocol::Pop => self.pop(account).await?.quit().await,
@@ -273,6 +274,19 @@ impl Mail {
         }
     }
 
+    async fn connect(&self, account: &Account) -> Result<Imap> {
+        let credential = self.credential(account).await?;
+        Imap::connect(account, &credential).await.inspect_err(|e| self.check_rejected(account, e))
+    }
+
+    /// Don't keep trying credentials that the server turned down.
+    fn check_rejected(&self, account: &Account, e: &anyhow::Error) {
+        if e.is::<Rejected>() {
+            self.inner.secrets.reread(&account.id);
+            self.inner.tokens.forget(&account.id);
+        }
+    }
+
     fn pool(&self, account: &str) -> Arc<Pool> {
         let mut pools = self.inner.pools.lock().unwrap();
         pools
@@ -301,14 +315,14 @@ impl Mail {
             }
             return Ok(Lease { imap: Some(imap), pool, _slot: slot });
         }
-        let imap = Imap::connect(account, &self.credential(account).await?).await?;
+        let imap = self.connect(account).await?;
         Ok(Lease { imap: Some(imap), pool, _slot: slot })
     }
 
     /// POP servers lock the mailbox, so callers hold the account's only slot.
     async fn pop(&self, account: &Account) -> Result<Pop> {
         let Credential::Password(password) = self.credential(account).await? else { bail!("POP needs a password") };
-        Pop::connect(account, &password).await
+        Pop::connect(account, &password).await.inspect_err(|e| self.check_rejected(account, e))
     }
 
     async fn pop_slot(&self, account: &Account) -> Result<OwnedSemaphorePermit> {
@@ -668,7 +682,7 @@ impl Mail {
             }
         }
         // A connection of its own: IDLE occupies it completely.
-        let mut c = Imap::connect(account, &self.credential(account).await?).await?;
+        let mut c = self.connect(account).await?;
         let mut counted = Instant::now();
         c.select(inbox.mailbox()).await?;
         // Mail may have arrived between the first sync and this SELECT.
